@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIRBOT P7 · Interface de Contrôle Sécurisée (7 axes)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Sticky Safety Header -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" id="ws-dot" title="État WebSocket"></span>
+        <div>
+          <h1>AIRBOT P7 · Contrôle Sécurisé (7 axes)</h1>
+          <p class="subtitle" id="service-subtitle">arm-p7-sdk 1.2.8 · Asservissement couple &amp; vitesse</p>
+        </div>
+      </div>
+      <button class="conn-pill" id="btn-open-conn" title="Configurer la connexion au robot P7">
+        <span class="pill-indicator"></span>
+        <span id="conn-label">Simulation locale</span>
+        <span class="pill-edit">Configurer</span>
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <div class="safety-badge ok" id="safety-badge">
+        <span class="safety-dot"></span>
+        <span id="safety-text">SÉCURITÉ OK</span>
+      </div>
+      <button class="btn btn-arm hidden" id="btn-arm" title="Acquérir le bail de contrôle (après vérification de la zone)">
+        Activer le pilotage
+      </button>
+      <button class="btn btn-disarm hidden" id="btn-disarm" title="Repasser en IDLE et relâcher le contrôle">
+        Lecture seule (IDLE)
+      </button>
+      <button class="btn btn-reset hidden" id="btn-reset">Réarmer</button>
+      <button class="btn btn-estop" id="btn-estop" title="Arrêt immédiat (Touche Espace)">
+        ARRÊT D'URGENCE
+      </button>
+    </div>
+  </header>
+
+  <!-- Read-Only Observation Banner (default on real P7 connect) -->
+  <div class="readonly-banner hidden" id="readonly-banner">
+    <div class="fault-content">
+      <strong>Mode Observation (Lecture seule · Aucun mouvement envoyé au P7)</strong>
+      <span>Le robot reste en <code>IDLE</code>. Vérifiez la zone, les personnes autour et les limites avant d'activer le pilotage.</span>
+    </div>
+    <button class="btn btn-arm" id="btn-arm-banner">Activer le pilotage</button>
+  </div>
+
+  <!-- Fault Banner (visible when E-Stop or Collision tripped) -->
+  <div class="fault-banner hidden" id="fault-banner">
+    <div class="fault-content">
+      <strong id="fault-title">Arrêt de sécurité actif</strong>
+      <span id="fault-reason"></span>
+    </div>
+    <button class="btn btn-reset" id="btn-reset-banner">Vérifier la zone &amp; Réarmer</button>
+  </div>
+
+  <!-- Profile & Mode Bar -->
+  <section class="toolbar">
+    <div class="toolbar-group">
+      <label class="group-label">Profil de sécurité</label>
+      <div class="segmented" id="profile-buttons">
+        <button class="seg-btn active" data-profile="debutant">Débutant · Ultra-doux</button>
+        <button class="seg-btn" data-profile="collaboratif">Collaboratif</button>
+        <button class="seg-btn" data-profile="atelier">Standard Atelier</button>
+      </div>
+      <span class="helper-text" id="profile-desc">
+        Vitesse très lente (≤ 20°/s) et couple très faible : le bras s'arrête au moindre contact.
+      </span>
+    </div>
+
+    <div class="toolbar-group">
+      <label class="group-label">Mode de contrôle</label>
+      <div class="segmented" id="mode-buttons">
+        <button class="seg-btn active" data-mode="position_mit" title="Commande en position avec plafond d'effort et de vitesse">
+          Position sécurisée (Servo)
+        </button>
+        <button class="seg-btn" data-mode="velocity" title="Maintenir les boutons +/- pour déplacer à vitesse plafonnée">
+          Vitesse limitée (Jog)
+        </button>
+        <button class="seg-btn" data-mode="gravity_comp" title="Compense uniquement la gravité : le bras se guide à la main">
+          Compensation gravité (Libre)
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main 2-Column Workspace -->
+  <main class="workspace">
+    <!-- Left Column: Live Arm Visualization + Torque/Velocity Telemetry -->
+    <section class="col-left">
+      <div class="card viz-card">
+        <div class="card-header">
+          <div>
+            <h2>Visualisation temps réel · AIRBOT P7 (7 axes)</h2>
+            <p class="card-sub">Glissez sur la vue 3D pour tourner la caméra · Halo articulaire = charge en couple</p>
+          </div>
+          <div class="viz-actions">
+            <button class="btn btn-sm btn-warn" id="btn-obstacle" title="Simule un contact avec une personne ou un objet pour tester l'arrêt surcouple">
+              Simuler un contact / obstacle
+            </button>
+            <button class="btn btn-sm btn-ghost" id="btn-reset-cam">Recentrer vue</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap">
+          <canvas id="arm-canvas" width="760" height="420"></canvas>
+          <div class="hud-overlay">
+            <div class="hud-box">
+              <span class="hud-label">Position outil (TCP)</span>
+              <span class="hud-val" id="tcp-readout">X: 0.0 · Y: 0.0 · Z: 0.0 cm</span>
+            </div>
+            <div class="hud-clamps" id="clamp-badges">
+              <span class="clamp-pill" id="clamp-vel">Vitesse plafonnée</span>
+              <span class="clamp-pill" id="clamp-torque">Couple plafonné</span>
+              <span class="clamp-pill" id="clamp-z">Plancher Z actif</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Real-Time Torque & Velocity Meters -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Télémétrie Couple &amp; Vitesse (J1–J7)</h2>
+            <p class="card-sub">Vert &lt; 65 % · Orange 65–90 % · Rouge &gt; 90 % (arrêt surcouple imminent)</p>
+          </div>
+        </div>
+        <div class="telemetry-grid" id="telemetry-grid"></div>
+      </div>
+    </section>
+
+    <!-- Right Column: Controls, Safety Limits & Event Log -->
+    <section class="col-right">
+      <!-- Quick Safe Poses -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Positions rapides sécurisées</h2>
+            <p class="card-sub">Trajectoire lissée et limitée en vitesse et en couple</p>
+          </div>
+        </div>
+        <div class="pose-grid" id="pose-grid"></div>
+      </div>
+
+      <!-- Joint & Gripper Controls -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 id="ctrl-panel-title">Pilotage articulaire (Position sécurisée)</h2>
+            <p class="card-sub" id="ctrl-panel-sub">Déplacez les curseurs : le contrôleur lisse la vitesse et limite le couple.</p>
+          </div>
+        </div>
+
+        <div id="position-controls" class="joint-controls"></div>
+        <div id="velocity-controls" class="joint-controls hidden"></div>
+        <div id="gravity-notice" class="notice-box hidden">
+          <strong>Mode Compensation de gravité actif</strong>
+          <p>Les moteurs compensent uniquement le poids du bras P7. Vous pouvez déplacer le robot librement à la main sans résistance.</p>
+        </div>
+
+        <div class="gripper-panel">
+          <div class="gripper-header">
+            <div>
+              <strong>Pince · Effecteur EEF</strong>
+              <span class="eef-badge" id="eef-badge">G2P · IDLE</span>
+            </div>
+            <span class="joint-val" id="gripper-val">0.0 mm (0 %)</span>
+          </div>
+
+          <div class="gripper-actions">
+            <button class="btn btn-sm btn-primary gripper-btn" data-grip-action="open">Ouvrir (70 mm)</button>
+            <button class="btn btn-sm btn-ghost gripper-btn" data-grip-action="half">Mi-ouverte (35 mm)</button>
+            <button class="btn btn-sm btn-warn gripper-btn" data-grip-action="close">Fermer doux (0 mm)</button>
+            <button class="btn btn-sm btn-ghost gripper-btn" data-grip-action="idle" title="Relâche la force moteur de la pince">Relâcher (IDLE)</button>
+          </div>
+
+          <input type="range" id="gripper-slider" min="0" max="100" value="0" />
+          <div class="gripper-labels">
+            <span>Fermée (0 mm)</span>
+            <span>35 mm</span>
+            <span>Ouverte (70 mm)</span>
+          </div>
+
+          <div class="gripper-telemetry">
+            <div class="meter-row">
+              <div class="meter-meta">
+                <span>Effort pince (serrage)</span>
+                <span id="grip-eff-readout">0.00 / 3.00</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="meter-grip-eff"></div></div>
+            </div>
+            <div class="gripper-stats">
+              <span id="grip-vel-readout">Vitesse : 0.0 mm/s</span>
+              <span id="grip-temp-readout">Temp. : 29°C</span>
+            </div>
+          </div>
+
+          <div class="gripper-limits">
+            <div class="limit-item">
+              <div class="limit-top">
+                <label for="slider-grip-speed">Vitesse max pince</label>
+                <strong id="val-grip-speed">50 mm/s</strong>
+              </div>
+              <input type="range" id="slider-grip-speed" min="10" max="200" step="10" value="50" />
+            </div>
+            <div class="limit-item">
+              <div class="limit-top">
+                <label for="slider-grip-effort">Effort max pince (sécurité objets/doigts)</label>
+                <strong id="val-grip-effort">3.0</strong>
+              </div>
+              <input type="range" id="slider-grip-effort" min="1" max="15" step="0.5" value="3" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Safety Limits Panel -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Limites d'asservissement (Couple &amp; Vitesse)</h2>
+            <p class="card-sub">Réglages appliqués immédiatement dans la boucle 50 Hz</p>
+          </div>
+        </div>
+
+        <div class="limits-list">
+          <div class="limit-item">
+            <div class="limit-top">
+              <label for="slider-speed">Plafond de vitesse globale</label>
+              <strong id="val-speed">100 %</strong>
+            </div>
+            <input type="range" id="slider-speed" min="10" max="100" step="5" value="100" />
+            <span class="limit-hint">Réduit la vitesse maximale autorisée sur les 7 axes (rampe d'accélération incluse).</span>
+          </div>
+
+          <div class="limit-item">
+            <div class="limit-top">
+              <label for="slider-torque">Plafond de couple / effort (eff)</label>
+              <strong id="val-torque">100 %</strong>
+            </div>
+            <input type="range" id="slider-torque" min="20" max="100" step="5" value="100" />
+            <span class="limit-hint">Limite l'effort transmis aux moteurs (N·m) et le seuil d'arrêt surcouple automatique.</span>
+          </div>
+
+          <div class="limit-item">
+            <div class="limit-top">
+              <label for="slider-stiffness">Souplesse / Rigidité (Kp)</label>
+              <strong id="val-stiffness">100 %</strong>
+            </div>
+            <input type="range" id="slider-stiffness" min="20" max="100" step="5" value="100" />
+            <span class="limit-hint">Réduit la fenêtre d'erreur autorisée pour un comportement encore plus doux au contact.</span>
+          </div>
+
+          <div class="limit-item">
+            <div class="limit-top">
+              <label for="slider-zmin">Plancher virtuel de table (Z min)</label>
+              <strong id="val-zmin">8 cm</strong>
+            </div>
+            <input type="range" id="slider-zmin" min="0" max="30" step="1" value="8" />
+            <span class="limit-hint">Empêche l'outil de descendre sous cette hauteur pour protéger la table et le matériel.</span>
+          </div>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="chk-collision" checked />
+            <span>Arrêt automatique immédiat en cas de surcouple / contact détecté</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Safety Event Log -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Journal de sécurité</h2>
+            <p class="card-sub">Historique temps réel des limites, contacts et changements de mode</p>
+          </div>
+        </div>
+        <ul class="event-log" id="event-log"></ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- Connection Modal -->
+  <div class="modal-backdrop hidden" id="conn-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Connexion à l'AIRBOT P7 (`arm-p7-sdk` 1.2.8)</h3>
+        <button class="btn-close" id="btn-close-conn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-note">
+          Toute connexion au vrai AIRBOT P7 démarre en <strong>Lecture seule (IDLE)</strong> : aucun mouvement n'est envoyé tant que vous ne cliquez pas sur <em>Activer le pilotage</em>.
+        </p>
+
+        <div class="driver-tabs" id="driver-tabs">
+          <button class="tab-btn active" data-driver="p7_grpc">AIRBOT P7 · gRPC (:50071)</button>
+          <button class="tab-btn" data-driver="p7_dds">AIRBOT P7 · DDS</button>
+          <button class="tab-btn" data-driver="simulation">Simulation 7 axes</button>
+        </div>
+
+        <div class="driver-form" id="form-p7_grpc">
+          <label>Adresse IP du P7 <input type="text" id="inp-grpc-host" value="192.168.25.201" /></label>
+          <label>Port gRPC <input type="number" id="inp-grpc-port" value="50071" /></label>
+          <p class="form-hint">Utilise <code>AirbotClient(backend="grpc")</code> de <code>arm-p7-sdk</code> 1.2.8.</p>
+        </div>
+
+        <div class="driver-form hidden" id="form-p7_dds">
+          <label>DDS Domain ID <input type="number" id="inp-dds-domain" value="0" /></label>
+          <label>Côté (side)
+            <select id="inp-dds-side">
+              <option value="none">none (bras unique)</option>
+              <option value="left">left</option>
+              <option value="right">right</option>
+            </select>
+          </label>
+          <p class="form-hint">Utilise <code>AirbotClient(backend="dds")</code> de <code>arm-p7-sdk</code> 1.2.8.</p>
+        </div>
+
+        <div class="driver-form hidden" id="form-simulation">
+          <p>Simulateur physique 7 axes intégré avec gravité, inertie et test de contact/obstacle.</p>
+        </div>
+
+        <div class="modal-error hidden" id="conn-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="btn-cancel-conn">Annuler</button>
+        <button class="btn btn-primary" id="btn-apply-conn">Connecter (Lecture seule)</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

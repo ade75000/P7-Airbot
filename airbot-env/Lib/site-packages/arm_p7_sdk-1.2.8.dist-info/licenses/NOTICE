@@ -1,0 +1,22 @@
+NOTICE
+
+This software is licensed under the Apache License, Version 2.0.
+
+SAFETY DISCLAIMER:
+
+This SDK is intended for research, development, and integration purposes only.
+It is NOT designed, tested, or certified for use in safety-critical systems.
+
+Any modification of this software may result in loss of safety guarantees,
+unexpected motion, or physical damage to equipment and personnel.
+
+The original authors and contributors assume NO responsibility or liability
+for any consequences arising from the use of modified versions of this software.
+
+请注意：
+
+本软件开发包允许按照 Apache License 2.0 进行修改和再发布。
+但任何修改行为都可能引入不可预期的风险。
+
+原作者及贡献者不对修改后的软件安全性、可靠性或适用性
+承担任何责任。修改后的软件使用风险由使用者自行承担。

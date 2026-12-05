@@ -1,0 +1,403 @@
+"""7-DOF safety supervision layer for AIRBOT P7:
+- Per-joint torque/effort ceilings (`eff` in JointMoveOptions + MIT error clamping)
+- Per-joint velocity & acceleration clamping (rate-limited smooth trajectories)
+- Automatic collision / over-torque stop
+- Virtual table floor (Z min) protection
+- Software Emergency Stop & explicit control-arming gate (read-only on connect)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+import math
+import time
+
+from .kinematics import (
+    JOINT_HARD_LOWER,
+    JOINT_HARD_UPPER,
+    JOINT_RATED_TORQUE,
+    NUM_JOINTS,
+    forward_kinematics,
+)
+
+
+@dataclass
+class SafetyProfile:
+    id: str
+    name: str
+    description: str
+    max_vel: List[float]          # rad/s per joint (7)
+    max_acc: List[float]          # rad/s^2 per joint (7)
+    max_torque: List[float]       # effort / torque ceiling per joint (7)
+    mit_kp: List[float]           # MIT stiffness gains (7)
+    mit_kd: List[float]           # MIT damping gains (7)
+    vel_scaling_ptp: float        # velocity_scaling_factor for PTP planning
+    z_min_m: float                # Virtual table floor (meters)
+    collision_margin: float       # Trip at collision_margin * max_torque
+
+
+SAFETY_PROFILES: Dict[str, SafetyProfile] = {
+    "debutant": SafetyProfile(
+        id="debutant",
+        name="Débutant · Ultra-doux",
+        description="Vitesse très lente (≤ 20°/s) et couple très faible : le bras s'arrête au moindre contact.",
+        max_vel=[0.30, 0.30, 0.30, 0.35, 0.40, 0.40, 0.45],
+        max_acc=[0.50, 0.50, 0.50, 0.60, 0.80, 0.80, 0.90],
+        max_torque=[8.0, 8.0, 6.0, 6.0, 3.0, 3.0, 2.5],
+        mit_kp=[18.0, 25.0, 18.0, 22.0, 8.0, 8.0, 6.0],
+        mit_kd=[1.8, 2.0, 1.6, 1.8, 0.35, 0.35, 0.25],
+        vel_scaling_ptp=0.08,
+        z_min_m=0.08,
+        collision_margin=0.95,
+    ),
+    "collaboratif": SafetyProfile(
+        id="collaboratif",
+        name="Collaboratif · Humains proches",
+        description="Adapté au travail près de personnes et de matériel fragile (effort et vitesse maîtrisés).",
+        max_vel=[0.60, 0.60, 0.65, 0.70, 0.85, 0.85, 0.95],
+        max_acc=[1.00, 1.00, 1.10, 1.20, 1.60, 1.60, 1.80],
+        max_torque=[14.0, 14.0, 10.0, 10.0, 4.5, 4.5, 3.5],
+        mit_kp=[35.0, 45.0, 35.0, 40.0, 12.0, 12.0, 10.0],
+        mit_kd=[1.6, 1.8, 1.5, 1.6, 0.30, 0.30, 0.22],
+        vel_scaling_ptp=0.15,
+        z_min_m=0.06,
+        collision_margin=0.95,
+    ),
+    "atelier": SafetyProfile(
+        id="atelier",
+        name="Standard Atelier",
+        description="Vitesse et couple modérés pour zone dégagée, toujours plafonnés en sécurité.",
+        max_vel=[1.05, 1.05, 1.15, 1.20, 1.40, 1.40, 1.60],
+        max_acc=[1.80, 1.80, 2.00, 2.10, 2.60, 2.60, 2.80],
+        max_torque=[24.0, 24.0, 16.0, 16.0, 6.5, 6.5, 5.5],
+        mit_kp=[55.0, 70.0, 55.0, 65.0, 18.0, 18.0, 15.0],
+        mit_kd=[1.4, 1.5, 1.4, 1.4, 0.25, 0.25, 0.20],
+        vel_scaling_ptp=0.25,
+        z_min_m=0.04,
+        collision_margin=0.98,
+    ),
+}
+
+
+@dataclass
+class SafetyLimits:
+    profile_id: str = "debutant"
+    speed_scale: float = 1.0          # 0.1 .. 1.0 multiplier on max_vel
+    torque_scale: float = 1.0         # 0.2 .. 1.0 multiplier on max_torque
+    stiffness_scale: float = 1.0      # 0.2 .. 1.0 multiplier on mit_kp
+    max_vel: List[float] = field(default_factory=lambda: list(SAFETY_PROFILES["debutant"].max_vel))
+    max_acc: List[float] = field(default_factory=lambda: list(SAFETY_PROFILES["debutant"].max_acc))
+    max_torque: List[float] = field(default_factory=lambda: list(SAFETY_PROFILES["debutant"].max_torque))
+    mit_kp: List[float] = field(default_factory=lambda: list(SAFETY_PROFILES["debutant"].mit_kp))
+    mit_kd: List[float] = field(default_factory=lambda: list(SAFETY_PROFILES["debutant"].mit_kd))
+    joint_lower: List[float] = field(default_factory=lambda: list(JOINT_HARD_LOWER))
+    joint_upper: List[float] = field(default_factory=lambda: list(JOINT_HARD_UPPER))
+    z_min_m: float = 0.08
+    soft_margin_rad: float = 0.04
+    collision_stop_enabled: bool = True
+    collision_margin: float = 0.95
+    watchdog_timeout_s: float = 2.0
+
+    def effective_max_vel(self) -> List[float]:
+        return [round(v * self.speed_scale, 4) for v in self.max_vel]
+
+    def effective_max_torque(self) -> List[float]:
+        return [
+            round(min(t * self.torque_scale, JOINT_RATED_TORQUE[i] * 0.65), 4)
+            for i, t in enumerate(self.max_torque)
+        ]
+
+    def effective_kp(self) -> List[float]:
+        return [round(k * self.stiffness_scale, 3) for k in self.mit_kp]
+
+    def effective_kd(self) -> List[float]:
+        return list(self.mit_kd)
+
+    def soft_lower(self) -> List[float]:
+        return [self.joint_lower[i] + self.soft_margin_rad for i in range(NUM_JOINTS)]
+
+    def soft_upper(self) -> List[float]:
+        return [self.joint_upper[i] - self.soft_margin_rad for i in range(NUM_JOINTS)]
+
+    def to_dict(self) -> dict:
+        return {
+            "profile_id": self.profile_id,
+            "speed_scale": self.speed_scale,
+            "torque_scale": self.torque_scale,
+            "stiffness_scale": self.stiffness_scale,
+            "max_vel": self.max_vel,
+            "effective_max_vel": self.effective_max_vel(),
+            "max_acc": self.max_acc,
+            "max_torque": self.max_torque,
+            "effective_max_torque": self.effective_max_torque(),
+            "mit_kp": self.effective_kp(),
+            "mit_kd": self.effective_kd(),
+            "z_min_m": self.z_min_m,
+            "soft_lower": [round(x, 3) for x in self.soft_lower()],
+            "soft_upper": [round(x, 3) for x in self.soft_upper()],
+            "collision_stop_enabled": self.collision_stop_enabled,
+            "collision_margin": self.collision_margin,
+            "watchdog_timeout_s": self.watchdog_timeout_s,
+        }
+
+
+@dataclass
+class SafeCommand:
+    """Output of the safety supervisor at each 50 Hz control tick."""
+    q_cmd: List[float]
+    v_cmd: List[float]
+    kp: List[float]
+    kd: List[float]
+    torque_limit: List[float]
+    clamped_velocity: bool = False
+    clamped_torque_window: bool = False
+    clamped_joint_bounds: bool = False
+    blocked_z_floor: bool = False
+
+
+class SafetySupervisor:
+    """Enforces 7-DOF velocity, acceleration, torque, workspace, and collision limits."""
+
+    def __init__(self, limits: Optional[SafetyLimits] = None) -> None:
+        self.limits = limits or SafetyLimits()
+        self.estop_active: bool = False
+        self.collision_tripped: bool = False
+        self.trip_reason: Optional[str] = None
+        self.trip_joint: Optional[int] = None
+        self.watchdog_tripped: bool = False
+        self._last_heartbeat: float = time.monotonic()
+        self._prev_v_cmd: List[float] = [0.0] * NUM_JOINTS
+
+    def apply_profile(self, profile_id: str) -> SafetyProfile:
+        if profile_id not in SAFETY_PROFILES:
+            raise ValueError(f"Profil inconnu: {profile_id}")
+        p = SAFETY_PROFILES[profile_id]
+        self.limits.profile_id = p.id
+        self.limits.max_vel = list(p.max_vel)
+        self.limits.max_acc = list(p.max_acc)
+        self.limits.max_torque = list(p.max_torque)
+        self.limits.mit_kp = list(p.mit_kp)
+        self.limits.mit_kd = list(p.mit_kd)
+        self.limits.z_min_m = p.z_min_m
+        self.limits.collision_margin = p.collision_margin
+        self.limits.speed_scale = 1.0
+        self.limits.torque_scale = 1.0
+        self.limits.stiffness_scale = 1.0
+        return p
+
+    def heartbeat(self) -> None:
+        self._last_heartbeat = time.monotonic()
+        if self.watchdog_tripped:
+            self.watchdog_tripped = False
+
+    def trigger_estop(self, reason: str = "Arrêt d'urgence déclenché par l'opérateur") -> None:
+        self.estop_active = True
+        self.trip_reason = reason
+        self._prev_v_cmd = [0.0] * NUM_JOINTS
+
+    def reset_faults(self) -> None:
+        self.estop_active = False
+        self.collision_tripped = False
+        self.watchdog_tripped = False
+        self.trip_reason = None
+        self.trip_joint = None
+        self._prev_v_cmd = [0.0] * NUM_JOINTS
+        self._last_heartbeat = time.monotonic()
+
+    @property
+    def is_safe_to_move(self) -> bool:
+        return not (self.estop_active or self.collision_tripped)
+
+    def check_torque_and_collision(
+        self,
+        measured_torque: List[float],
+        external_torque: Optional[List[float]] = None,
+    ) -> Tuple[bool, Optional[str], List[float]]:
+        """Check measured joint efforts against configured ceilings."""
+        eff_max_t = self.limits.effective_max_torque()
+        ratios = [
+            round(abs(measured_torque[i]) / max(eff_max_t[i], 1e-6), 3)
+            for i in range(NUM_JOINTS)
+        ]
+
+        if not self.limits.collision_stop_enabled or self.collision_tripped or self.estop_active:
+            return False, None, ratios
+
+        for i in range(NUM_JOINTS):
+            limit_i = eff_max_t[i] * self.limits.collision_margin
+            ext_i = abs(external_torque[i]) if external_torque else 0.0
+            if abs(measured_torque[i]) > limit_i or ext_i > limit_i * 0.85:
+                self.collision_tripped = True
+                self.trip_joint = i
+                self.trip_reason = (
+                    f"Surcouple détecté sur J{i + 1} "
+                    f"({abs(measured_torque[i]):.2f} N·m > limite {eff_max_t[i]:.2f} N·m) "
+                    "— arrêt de sécurité"
+                )
+                self._prev_v_cmd = [0.0] * NUM_JOINTS
+                return True, self.trip_reason, ratios
+
+        return False, None, ratios
+
+    def compute_safe_position_command(
+        self,
+        q_curr: List[float],
+        q_goal: List[float],
+        dt: float,
+    ) -> SafeCommand:
+        """Compute velocity-, acceleration-, workspace-, and torque-window-clamped command."""
+        eff_vel = self.limits.effective_max_vel()
+        eff_torque = self.limits.effective_max_torque()
+        eff_kp = self.limits.effective_kp()
+        eff_kd = self.limits.effective_kd()
+        lower = self.limits.soft_lower()
+        upper = self.limits.soft_upper()
+
+        clamped_bounds = False
+        clamped_vel = False
+        clamped_torque_win = False
+        blocked_z = False
+
+        if not self.is_safe_to_move or dt <= 0.0:
+            self._prev_v_cmd = [0.0] * NUM_JOINTS
+            return SafeCommand(
+                q_cmd=list(q_curr),
+                v_cmd=[0.0] * NUM_JOINTS,
+                kp=[k * 0.25 for k in eff_kp],
+                kd=eff_kd,
+                torque_limit=eff_torque,
+            )
+
+        q_bounded = []
+        for i in range(NUM_JOINTS):
+            g = q_goal[i]
+            if g < lower[i]:
+                g = lower[i]
+                clamped_bounds = True
+            elif g > upper[i]:
+                g = upper[i]
+                clamped_bounds = True
+            q_bounded.append(g)
+
+        q_next = list(q_curr)
+        v_next = [0.0] * NUM_JOINTS
+        for i in range(NUM_JOINTS):
+            err = q_bounded[i] - q_curr[i]
+            a_max = self.limits.max_acc[i]
+            v_des = err / max(dt, 1e-3)
+            v_brake = math.sqrt(2.0 * a_max * abs(err))
+            v_cap = min(eff_vel[i], v_brake) if abs(err) < 0.25 else eff_vel[i]
+
+            if abs(v_des) > v_cap:
+                v_des = math.copysign(v_cap, v_des)
+                if abs(err / max(dt, 1e-3)) > eff_vel[i]:
+                    clamped_vel = True
+
+            dv = v_des - self._prev_v_cmd[i]
+            max_dv = a_max * dt
+            if abs(dv) > max_dv:
+                v_des = self._prev_v_cmd[i] + math.copysign(max_dv, dv)
+
+            if abs(v_des) > eff_vel[i]:
+                v_des = math.copysign(eff_vel[i], v_des)
+                clamped_vel = True
+
+            v_next[i] = v_des
+            q_step = q_curr[i] + v_des * dt
+
+            # Torque-limiting error window: Kp * |q_cmd - q_curr| <= eff_torque[i]
+            max_err_for_torque = eff_torque[i] / max(eff_kp[i], 1e-3)
+            step_err = q_step - q_curr[i]
+            if abs(step_err) > max_err_for_torque:
+                q_step = q_curr[i] + math.copysign(max_err_for_torque, step_err)
+                clamped_torque_win = True
+
+            q_next[i] = min(max(q_step, lower[i]), upper[i])
+
+        _, curr_tcp = forward_kinematics(q_curr)
+        _, next_tcp = forward_kinematics(q_next)
+        if next_tcp[2] < self.limits.z_min_m and next_tcp[2] < curr_tcp[2]:
+            q_next = list(q_curr)
+            v_next = [0.0] * NUM_JOINTS
+            blocked_z = True
+
+        self._prev_v_cmd = list(v_next)
+        return SafeCommand(
+            q_cmd=q_next,
+            v_cmd=v_next,
+            kp=eff_kp,
+            kd=eff_kd,
+            torque_limit=eff_torque,
+            clamped_velocity=clamped_vel,
+            clamped_torque_window=clamped_torque_win,
+            clamped_joint_bounds=clamped_bounds,
+            blocked_z_floor=blocked_z,
+        )
+
+    def compute_safe_velocity_command(
+        self,
+        q_curr: List[float],
+        v_target: List[float],
+        dt: float,
+    ) -> SafeCommand:
+        """Velocity-controlled jog mode with strict velocity, accel, joint-limit, and Z-floor clamps."""
+        eff_vel = self.limits.effective_max_vel()
+        eff_torque = self.limits.effective_max_torque()
+        eff_kp = self.limits.effective_kp()
+        eff_kd = self.limits.effective_kd()
+        lower = self.limits.soft_lower()
+        upper = self.limits.soft_upper()
+
+        clamped_vel = False
+        clamped_bounds = False
+        blocked_z = False
+
+        if not self.is_safe_to_move or dt <= 0.0:
+            self._prev_v_cmd = [0.0] * NUM_JOINTS
+            return SafeCommand(
+                q_cmd=list(q_curr),
+                v_cmd=[0.0] * NUM_JOINTS,
+                kp=[0.0] * NUM_JOINTS,
+                kd=eff_kd,
+                torque_limit=eff_torque,
+            )
+
+        v_next = [0.0] * NUM_JOINTS
+        q_next = list(q_curr)
+        for i in range(NUM_JOINTS):
+            v_des = v_target[i]
+            if abs(v_des) > eff_vel[i]:
+                v_des = math.copysign(eff_vel[i], v_des)
+                clamped_vel = True
+
+            max_dv = self.limits.max_acc[i] * dt
+            dv = v_des - self._prev_v_cmd[i]
+            if abs(dv) > max_dv:
+                v_des = self._prev_v_cmd[i] + math.copysign(max_dv, dv)
+
+            if (q_curr[i] <= lower[i] and v_des < 0) or (q_curr[i] >= upper[i] and v_des > 0):
+                v_des = 0.0
+                clamped_bounds = True
+
+            v_next[i] = v_des
+            q_next[i] = min(max(q_curr[i] + v_des * dt, lower[i]), upper[i])
+
+        _, curr_tcp = forward_kinematics(q_curr)
+        _, next_tcp = forward_kinematics(q_next)
+        if next_tcp[2] < self.limits.z_min_m and next_tcp[2] < curr_tcp[2]:
+            q_next = list(q_curr)
+            v_next = [0.0] * NUM_JOINTS
+            blocked_z = True
+
+        self._prev_v_cmd = list(v_next)
+        return SafeCommand(
+            q_cmd=q_next,
+            v_cmd=v_next,
+            kp=eff_kp,
+            kd=eff_kd,
+            torque_limit=eff_torque,
+            clamped_velocity=clamped_vel,
+            clamped_joint_bounds=clamped_bounds,
+            blocked_z_floor=blocked_z,
+        )

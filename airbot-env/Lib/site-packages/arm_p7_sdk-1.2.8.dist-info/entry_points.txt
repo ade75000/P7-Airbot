@@ -1,0 +1,2 @@
+[console_scripts]
+arm-p7-sdk = arm_p7_sdk.cli:main

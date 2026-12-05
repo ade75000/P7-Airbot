@@ -1,0 +1,739 @@
+(() => {
+  const RAD2DEG = 180 / Math.PI;
+  const DEG2RAD = Math.PI / 180;
+
+  let latest = null;
+  let ws = null;
+  let uiInitialized = false;
+  let numJoints = 7;
+  let draggingSlider = new Set();
+  let selectedDriverTab = "p7_grpc";
+  let activeJog = [];
+
+  // 3D Orbit camera state
+  let camYaw = 0.65;
+  let camPitch = 0.35;
+  let isOrbiting = false;
+  let lastPointer = { x: 0, y: 0 };
+
+  // DOM refs
+  const wsDot = document.getElementById("ws-dot");
+  const serviceSubtitle = document.getElementById("service-subtitle");
+  const connLabel = document.getElementById("conn-label");
+  const safetyBadge = document.getElementById("safety-badge");
+  const safetyText = document.getElementById("safety-text");
+  const btnArm = document.getElementById("btn-arm");
+  const btnArmBanner = document.getElementById("btn-arm-banner");
+  const btnDisarm = document.getElementById("btn-disarm");
+  const btnReset = document.getElementById("btn-reset");
+  const btnResetBanner = document.getElementById("btn-reset-banner");
+  const btnEstop = document.getElementById("btn-estop");
+  const readonlyBanner = document.getElementById("readonly-banner");
+  const faultBanner = document.getElementById("fault-banner");
+  const faultReason = document.getElementById("fault-reason");
+  const profileDesc = document.getElementById("profile-desc");
+  const tcpReadout = document.getElementById("tcp-readout");
+  const clampVel = document.getElementById("clamp-vel");
+  const clampTorque = document.getElementById("clamp-torque");
+  const clampZ = document.getElementById("clamp-z");
+  const telemetryGrid = document.getElementById("telemetry-grid");
+  const poseGrid = document.getElementById("pose-grid");
+  const posControls = document.getElementById("position-controls");
+  const velControls = document.getElementById("velocity-controls");
+  const gravNotice = document.getElementById("gravity-notice");
+  const ctrlPanelTitle = document.getElementById("ctrl-panel-title");
+  const ctrlPanelSub = document.getElementById("ctrl-panel-sub");
+  const gripperSlider = document.getElementById("gripper-slider");
+  const gripperVal = document.getElementById("gripper-val");
+  const eefBadge = document.getElementById("eef-badge");
+  const gripEffReadout = document.getElementById("grip-eff-readout");
+  const meterGripEff = document.getElementById("meter-grip-eff");
+  const gripVelReadout = document.getElementById("grip-vel-readout");
+  const gripTempReadout = document.getElementById("grip-temp-readout");
+  const sliderGripSpeed = document.getElementById("slider-grip-speed");
+  const valGripSpeed = document.getElementById("val-grip-speed");
+  const sliderGripEffort = document.getElementById("slider-grip-effort");
+  const valGripEffort = document.getElementById("val-grip-effort");
+  const eventLog = document.getElementById("event-log");
+  const btnObstacle = document.getElementById("btn-obstacle");
+  const canvas = document.getElementById("arm-canvas");
+  const ctx = canvas.getContext("2d");
+
+  const sliderSpeed = document.getElementById("slider-speed");
+  const valSpeed = document.getElementById("val-speed");
+  const sliderTorque = document.getElementById("slider-torque");
+  const valTorque = document.getElementById("val-torque");
+  const sliderStiff = document.getElementById("slider-stiffness");
+  const valStiff = document.getElementById("val-stiffness");
+  const sliderZmin = document.getElementById("slider-zmin");
+  const valZmin = document.getElementById("val-zmin");
+  const chkCollision = document.getElementById("chk-collision");
+
+  const connModal = document.getElementById("conn-modal");
+  const connError = document.getElementById("conn-error");
+
+  async function apiPost(path, payload = {}) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    return { ok: res.ok && data.ok !== false, data };
+  }
+
+  function wsSend(msg) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+
+  function connectWS() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.onopen = () => wsDot.classList.remove("offline");
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg && msg.state) applySnapshot(msg);
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      wsDot.classList.add("offline");
+      setTimeout(connectWS, 1200);
+    };
+  }
+
+  function buildDynamicUI(snap) {
+    const names = snap.meta.joint_names;
+    numJoints = snap.state.num_joints || names.length;
+    activeJog = new Array(numJoints).fill(0);
+    const lower = snap.safety.limits.soft_lower;
+    const upper = snap.safety.limits.soft_upper;
+
+    telemetryGrid.innerHTML = names
+      .map(
+        (name, i) => `
+      <div class="telem-card" id="telem-card-${i}">
+        <div class="telem-head">
+          <span>${name}</span>
+          <span class="telem-temp" id="telem-temp-${i}">30°C</span>
+        </div>
+        <div class="meter-row">
+          <div class="meter-meta">
+            <span>Couple / Effort</span>
+            <span id="telem-tau-${i}">0.00 / 8.00 N·m</span>
+          </div>
+          <div class="meter-track"><div class="meter-fill" id="meter-tau-${i}"></div></div>
+        </div>
+        <div class="meter-row">
+          <div class="meter-meta">
+            <span>Vitesse</span>
+            <span id="telem-vel-${i}">0.0 / 17.0 °/s</span>
+          </div>
+          <div class="meter-track"><div class="meter-fill" id="meter-vel-${i}"></div></div>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    poseGrid.innerHTML = Object.entries(snap.meta.poses)
+      .map(
+        ([id, p]) => `
+      <button class="pose-btn" data-pose="${id}">
+        <strong>${p.name}</strong>
+        <span>${p.description}</span>
+      </button>`
+      )
+      .join("");
+
+    poseGrid.querySelectorAll(".pose-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        apiPost("/api/command", { pose: btn.dataset.pose });
+      });
+    });
+
+    posControls.innerHTML = names
+      .map((name, i) => {
+        const minDeg = Math.round(lower[i] * RAD2DEG);
+        const maxDeg = Math.round(upper[i] * RAD2DEG);
+        const curDeg = Math.round(snap.state.target_q[i] * RAD2DEG);
+        return `
+        <div class="joint-row">
+          <div class="joint-row-top">
+            <span class="joint-name">${name}</span>
+            <span class="joint-val" id="pos-val-${i}">${curDeg}°</span>
+          </div>
+          <input type="range" id="pos-slider-${i}" min="${minDeg}" max="${maxDeg}" step="1" value="${curDeg}" />
+        </div>`;
+      })
+      .join("");
+
+    for (let i = 0; i < numJoints; i++) {
+      const sl = document.getElementById(`pos-slider-${i}`);
+      sl.addEventListener("pointerdown", () => draggingSlider.add(i));
+      sl.addEventListener("pointerup", () => draggingSlider.delete(i));
+      sl.addEventListener("change", () => draggingSlider.delete(i));
+      sl.addEventListener("input", () => {
+        if (!latest || !latest.control_armed) return;
+        const q = [...latest.state.target_q];
+        q[i] = Number(sl.value) * DEG2RAD;
+        wsSend({ action: "set_q", q });
+      });
+    }
+
+    velControls.innerHTML = names
+      .map(
+        (name, i) => `
+      <div class="jog-row">
+        <span class="joint-name">${name}</span>
+        <span class="joint-val" id="jog-val-${i}">0.0 °/s</span>
+        <button class="jog-btn" data-j="${i}" data-dir="-1">−</button>
+        <button class="jog-btn" data-j="${i}" data-dir="1">+</button>
+      </div>`
+      )
+      .join("");
+
+    velControls.querySelectorAll(".jog-btn").forEach((btn) => {
+      const j = Number(btn.dataset.j);
+      const dir = Number(btn.dataset.dir);
+      const startJog = (e) => {
+        e.preventDefault();
+        if (!latest || !latest.control_armed) return;
+        const maxV = latest.safety.limits.effective_max_vel[j];
+        activeJog[j] = dir * maxV * 0.85;
+        wsSend({ action: "set_v", v: activeJog });
+      };
+      const stopJog = () => {
+        if (activeJog[j] !== 0) {
+          activeJog[j] = 0;
+          wsSend({ action: "set_v", v: activeJog });
+        }
+      };
+      btn.addEventListener("pointerdown", startJog);
+      btn.addEventListener("pointerup", stopJog);
+      btn.addEventListener("pointerleave", stopJog);
+      btn.addEventListener("pointercancel", stopJog);
+    });
+
+    uiInitialized = true;
+  }
+
+  function applySnapshot(snap) {
+    latest = snap;
+    if (!uiInitialized) buildDynamicUI(snap);
+
+    const armed = !!snap.control_armed;
+    const safe = !!snap.safety.safe_to_move;
+
+    connLabel.textContent = snap.connection.endpoint;
+    const svc = snap.service || {};
+    const snPart = svc.arm_sn ? ` · SN ${svc.arm_sn}` : "";
+    serviceSubtitle.textContent = `FSM: ${svc.fsm_state || "IDLE"} · Contrôleur: ${svc.controller_state || "idle"}${snPart}`;
+
+    btnObstacle.classList.toggle("hidden", snap.connection.driver !== "simulation");
+
+    // Arm / Disarm / Reset controls
+    btnArm.classList.toggle("hidden", armed || !safe);
+    btnDisarm.classList.toggle("hidden", !armed || !safe);
+    readonlyBanner.classList.toggle("hidden", armed || !safe);
+
+    // Safety status pill
+    if (!safe) {
+      safetyBadge.className = "safety-badge danger";
+      safetyText.textContent = snap.safety.estop_active ? "ARRÊT D'URGENCE" : "ARRÊT SURCOUPLE";
+    } else if (!armed) {
+      safetyBadge.className = "safety-badge readonly";
+      safetyText.textContent = "LECTURE SEULE (IDLE)";
+    } else {
+      safetyBadge.className = "safety-badge ok";
+      safetyText.textContent = "PILOTAGE SÉCURISÉ";
+    }
+
+    btnReset.classList.toggle("hidden", safe);
+    faultBanner.classList.toggle("hidden", safe);
+    if (!safe) {
+      faultReason.textContent = snap.safety.trip_reason || "Arrêt de sécurité déclenché.";
+    }
+
+    // Lock motion widgets when in read-only or fault state
+    const canCommand = armed && safe;
+    poseGrid.querySelectorAll(".pose-btn").forEach((b) => (b.disabled = !canCommand));
+    for (let i = 0; i < numJoints; i++) {
+      const sl = document.getElementById(`pos-slider-${i}`);
+      if (sl) sl.disabled = !canCommand;
+    }
+    velControls.querySelectorAll(".jog-btn").forEach((b) => (b.disabled = !canCommand));
+    gripperSlider.disabled = !canCommand;
+    document.querySelectorAll(".gripper-btn").forEach((b) => {
+      b.disabled = b.dataset.gripAction === "idle" ? !safe : !canCommand;
+    });
+    document.querySelectorAll("#mode-buttons .seg-btn").forEach((b) => (b.disabled = !canCommand));
+
+    // Active profile highlight
+    const pid = snap.safety.limits.profile_id;
+    document.querySelectorAll("#profile-buttons .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.profile === pid);
+    });
+    if (snap.meta.profiles[pid]) {
+      profileDesc.textContent = snap.meta.profiles[pid].description;
+    }
+
+    // Active mode highlight
+    document.querySelectorAll("#mode-buttons .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === snap.mode);
+    });
+    posControls.classList.toggle("hidden", snap.mode !== "position_mit");
+    velControls.classList.toggle("hidden", snap.mode !== "velocity");
+    gravNotice.classList.toggle("hidden", snap.mode !== "gravity_comp");
+    if (snap.mode === "position_mit") {
+      ctrlPanelTitle.textContent = "Pilotage articulaire (Position sécurisée)";
+      ctrlPanelSub.textContent = armed
+        ? "Déplacez les curseurs : la vitesse et le couple restent plafonnés."
+        : "Lecture seule : activez le pilotage pour déplacer le bras.";
+    } else if (snap.mode === "velocity") {
+      ctrlPanelTitle.textContent = "Pilotage en vitesse limitée (Jog homme-mort)";
+      ctrlPanelSub.textContent = "Maintenez − ou + : le bras s'arrête dès que vous relâchez.";
+    } else {
+      ctrlPanelTitle.textContent = "Compensation de gravité (Guidage manuel)";
+      ctrlPanelSub.textContent = "Le bras P7 se déplace librement à la main sans à-coup.";
+    }
+
+    const c = snap.safety.active_clamps;
+    clampVel.classList.toggle("active", !!c.velocity);
+    clampTorque.classList.toggle("active", !!c.torque_window);
+    clampZ.classList.toggle("active", !!c.z_floor);
+
+    const [tx, ty, tz] = snap.state.tcp;
+    tcpReadout.textContent = `X: ${(tx * 100).toFixed(1)} · Y: ${(ty * 100).toFixed(1)} · Z: ${(tz * 100).toFixed(1)} cm`;
+
+    const lim = snap.safety.limits;
+    for (let i = 0; i < numJoints; i++) {
+      const tau = Math.abs(snap.state.torque[i] || 0);
+      const maxTau = lim.effective_max_torque[i];
+      const tauPct = Math.min(100, (tau / Math.max(maxTau, 0.01)) * 100);
+      const velDeg = Math.abs(snap.state.v[i] || 0) * RAD2DEG;
+      const maxVelDeg = lim.effective_max_vel[i] * RAD2DEG;
+      const velPct = Math.min(100, (velDeg / Math.max(maxVelDeg, 0.1)) * 100);
+
+      document.getElementById(`telem-temp-${i}`).textContent = `${(snap.state.temperature[i] || 0).toFixed(0)}°C`;
+      document.getElementById(`telem-tau-${i}`).textContent = `${tau.toFixed(2)} / ${maxTau.toFixed(2)} N·m`;
+      document.getElementById(`telem-vel-${i}`).textContent = `${velDeg.toFixed(1)} / ${maxVelDeg.toFixed(1)} °/s`;
+
+      const barTau = document.getElementById(`meter-tau-${i}`);
+      barTau.style.width = `${tauPct}%`;
+      barTau.className = `meter-fill ${tauPct >= 90 ? "danger" : tauPct >= 65 ? "warn" : ""}`;
+
+      const barVel = document.getElementById(`meter-vel-${i}`);
+      barVel.style.width = `${velPct}%`;
+      barVel.className = `meter-fill ${velPct >= 95 ? "warn" : ""}`;
+
+      const card = document.getElementById(`telem-card-${i}`);
+      card.classList.toggle("tripped", snap.safety.trip_joint === i && snap.safety.collision_tripped);
+
+      const curDeg = Math.round((snap.state.q[i] || 0) * RAD2DEG);
+      const tgtDeg = Math.round((snap.state.target_q[i] || 0) * RAD2DEG);
+      const posVal = document.getElementById(`pos-val-${i}`);
+      if (posVal) posVal.textContent = `${curDeg}° (cible ${tgtDeg}°)`;
+      const sl = document.getElementById(`pos-slider-${i}`);
+      if (sl && !draggingSlider.has(i)) sl.value = tgtDeg;
+
+      const jogVal = document.getElementById(`jog-val-${i}`);
+      if (jogVal) jogVal.textContent = `${((snap.state.v[i] || 0) * RAD2DEG).toFixed(1)} °/s`;
+    }
+
+    if (!draggingSlider.has("gripper")) {
+      gripperSlider.value = Math.round((snap.state.target_gripper || 0) * 100);
+    }
+    const mm = snap.state.gripper_mm != null ? snap.state.gripper_mm.toFixed(1) : "0.0";
+    gripperVal.textContent = `${mm} mm (${Math.round((snap.state.gripper || 0) * 100)} %)`;
+
+    const eefMode = (snap.state.eef_mode || "idle").toUpperCase();
+    const eefName = (snap.service && snap.service.eef_type) || "Pince";
+    eefBadge.textContent = snap.state.eef_detected ? `${eefName} · ${eefMode}` : "Aucune pince détectée";
+    eefBadge.classList.toggle("active", snap.state.eef_detected && eefMode !== "IDLE");
+
+    const gLim = snap.state.gripper_limits || { max_speed_mms: 50, max_effort: 3.0 };
+    const gEff = Math.abs(snap.state.gripper_effort || 0);
+    const gEffPct = Math.min(100, (gEff / Math.max(gLim.max_effort, 0.5)) * 100);
+    gripEffReadout.textContent = `${gEff.toFixed(2)} / ${gLim.max_effort.toFixed(1)}`;
+    meterGripEff.style.width = `${gEffPct}%`;
+    meterGripEff.className = `meter-fill ${gEffPct >= 90 ? "danger" : gEffPct >= 65 ? "warn" : ""}`;
+    gripVelReadout.textContent = `Vitesse : ${(snap.state.gripper_vel_mms || 0).toFixed(1)} mm/s`;
+    gripTempReadout.textContent = `Temp. : ${(snap.state.gripper_temp || 0).toFixed(0)}°C`;
+
+    if (!draggingSlider.has("grip_speed")) {
+      sliderGripSpeed.value = Math.round(gLim.max_speed_mms);
+      valGripSpeed.textContent = `${Math.round(gLim.max_speed_mms)} mm/s`;
+    }
+    if (!draggingSlider.has("grip_effort")) {
+      sliderGripEffort.value = gLim.max_effort;
+      valGripEffort.textContent = `${Number(gLim.max_effort).toFixed(1)}`;
+    }
+
+    if (!draggingSlider.has("speed")) {
+      const sp = Math.round(lim.speed_scale * 100);
+      sliderSpeed.value = sp;
+      valSpeed.textContent = `${sp} %`;
+    }
+    if (!draggingSlider.has("torque")) {
+      const tq = Math.round(lim.torque_scale * 100);
+      sliderTorque.value = tq;
+      valTorque.textContent = `${tq} %`;
+    }
+    if (!draggingSlider.has("stiff")) {
+      const st = Math.round(lim.stiffness_scale * 100);
+      sliderStiff.value = st;
+      valStiff.textContent = `${st} %`;
+    }
+    if (!draggingSlider.has("zmin")) {
+      const zm = Math.round(lim.z_min_m * 100);
+      sliderZmin.value = zm;
+      valZmin.textContent = `${zm} cm`;
+    }
+    chkCollision.checked = !!lim.collision_stop_enabled;
+
+    eventLog.innerHTML = snap.events
+      .map(
+        (ev) => `
+      <li class="event-item ${ev.level}">
+        <span class="event-ts">${ev.timestamp}</span>
+        <span>${ev.message}</span>
+      </li>`
+      )
+      .join("");
+  }
+
+  // --- 3D Projection & Canvas Renderer (7-DOF P7) ---
+  function project3D(pt, w, h) {
+    const [x, y, z] = pt;
+    const cy = Math.cos(camYaw);
+    const sy = Math.sin(camYaw);
+    const cp = Math.cos(camPitch);
+    const sp = Math.sin(camPitch);
+
+    const rx = x * cy - y * sy;
+    const ry = x * sy + y * cy;
+    const rz = z - 0.30;
+
+    const py = ry * cp - rz * sp;
+    const pz = ry * sp + rz * cp;
+
+    const scale = 470 / (1.65 - py * 0.52);
+    return [w * 0.5 + rx * scale, h * 0.62 - pz * scale, py];
+  }
+
+  function renderCanvas() {
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.strokeStyle = "rgba(100, 116, 139, 0.20)";
+    ctx.lineWidth = 1;
+    const gridR = 0.6;
+    for (let g = -6; g <= 6; g++) {
+      const v = g * 0.1;
+      const a = project3D([-gridR, v, 0], w, h);
+      const b = project3D([gridR, v, 0], w, h);
+      ctx.beginPath();
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      ctx.stroke();
+
+      const c = project3D([v, -gridR, 0], w, h);
+      const d = project3D([v, gridR, 0], w, h);
+      ctx.beginPath();
+      ctx.moveTo(c[0], c[1]);
+      ctx.lineTo(d[0], d[1]);
+      ctx.stroke();
+    }
+
+    const zMin = latest ? latest.safety.limits.z_min_m : 0.08;
+    if (zMin > 0.005) {
+      const corners = [
+        project3D([-0.55, -0.55, zMin], w, h),
+        project3D([0.55, -0.55, zMin], w, h),
+        project3D([0.55, 0.55, zMin], w, h),
+        project3D([-0.55, 0.55, zMin], w, h),
+      ];
+      ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
+      ctx.strokeStyle = "rgba(245, 158, 11, 0.55)";
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(corners[0][0], corners[0][1]);
+      corners.slice(1).forEach((p) => ctx.lineTo(p[0], p[1]));
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const origin = project3D([0, 0, 0], w, h);
+    [
+      { pt: [0.16, 0, 0], color: "#ef4444", label: "X" },
+      { pt: [0, 0.16, 0], color: "#22c55e", label: "Y" },
+      { pt: [0, 0, 0.16], color: "#3b82f6", label: "Z" },
+    ].forEach((ax) => {
+      const end = project3D(ax.pt, w, h);
+      ctx.strokeStyle = ax.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(origin[0], origin[1]);
+      ctx.lineTo(end[0], end[1]);
+      ctx.stroke();
+      ctx.fillStyle = ax.color;
+      ctx.font = "bold 11px sans-serif";
+      ctx.fillText(ax.label, end[0] + 4, end[1]);
+    });
+
+    if (latest && latest.state.skeleton) {
+      const skel = latest.state.skeleton;
+      const proj = skel.map((p) => project3D(p, w, h));
+
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.12)";
+      ctx.lineWidth = 6;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      skel.forEach((p, idx) => {
+        const sp = project3D([p[0], p[1], 0], w, h);
+        if (idx === 0) ctx.moveTo(sp[0], sp[1]);
+        else ctx.lineTo(sp[0], sp[1]);
+      });
+      ctx.stroke();
+
+      if (latest.state.target_tcp && latest.control_armed) {
+        const tp = project3D(latest.state.target_tcp, w, h);
+        ctx.strokeStyle = "rgba(29, 99, 220, 0.65)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.arc(tp[0], tp[1], 9, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      ctx.fillStyle = "#1e293b";
+      ctx.beginPath();
+      ctx.ellipse(proj[0][0], proj[0][1], 24, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const widths = [16, 14, 12, 11, 9, 8, 6];
+      for (let i = 0; i < proj.length - 1; i++) {
+        ctx.strokeStyle = i < 4 ? "#1e293b" : "#334155";
+        ctx.lineWidth = widths[i] || 6;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(proj[i][0], proj[i][1]);
+        ctx.lineTo(proj[i + 1][0], proj[i + 1][1]);
+        ctx.stroke();
+
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+        ctx.lineWidth = Math.max(2, (widths[i] || 6) * 0.28);
+        ctx.beginPath();
+        ctx.moveTo(proj[i][0], proj[i][1]);
+        ctx.lineTo(proj[i + 1][0], proj[i + 1][1]);
+        ctx.stroke();
+      }
+
+      const ratios = latest.state.torque_ratios || [];
+      for (let i = 0; i < numJoints && i < proj.length - 1; i++) {
+        const jp = proj[i];
+        const r = ratios[i] || 0;
+        const color = r >= 0.9 ? "#ef4444" : r >= 0.65 ? "#f59e0b" : "#10b981";
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.25;
+        ctx.beginPath();
+        ctx.arc(jp[0], jp[1], 12 + r * 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(jp[0], jp[1], 6.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fill();
+
+        ctx.fillStyle = "#0f172a";
+        ctx.font = "bold 10px sans-serif";
+        ctx.fillText(`J${i + 1}`, jp[0] + 9, jp[1] - 5);
+      }
+
+      const tcpP = proj[proj.length - 1];
+      const gripGap = 4 + (latest.state.gripper || 0) * 10;
+      ctx.strokeStyle = "#1d63dc";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(tcpP[0] - gripGap, tcpP[1] - 6);
+      ctx.lineTo(tcpP[0] - gripGap, tcpP[1] + 8);
+      ctx.moveTo(tcpP[0] + gripGap, tcpP[1] - 6);
+      ctx.lineTo(tcpP[0] + gripGap, tcpP[1] + 8);
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(renderCanvas);
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    isOrbiting = true;
+    lastPointer = { x: e.clientX, y: e.clientY };
+  });
+  window.addEventListener("pointerup", () => {
+    isOrbiting = false;
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!isOrbiting) return;
+    const dx = e.clientX - lastPointer.x;
+    const dy = e.clientY - lastPointer.y;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    camYaw += dx * 0.008;
+    camPitch = Math.max(-0.2, Math.min(1.3, camPitch + dy * 0.008));
+  });
+  document.getElementById("btn-reset-cam").addEventListener("click", () => {
+    camYaw = 0.65;
+    camPitch = 0.35;
+  });
+
+  // Safety & Arming actions
+  btnEstop.addEventListener("click", () => apiPost("/api/estop"));
+  btnReset.addEventListener("click", () => apiPost("/api/reset"));
+  btnResetBanner.addEventListener("click", () => apiPost("/api/reset"));
+  btnObstacle.addEventListener("click", () => apiPost("/api/obstacle", { joint_index: 1 }));
+  btnDisarm.addEventListener("click", () => apiPost("/api/disarm"));
+
+  async function requestArm() {
+    const okConfirm = window.confirm(
+      "Confirmez-vous que la zone autour de l'AIRBOT P7 est dégagée et que l'arrêt d'urgence physique est à portée de main ?"
+    );
+    if (!okConfirm) return;
+    const res = await apiPost("/api/arm");
+    if (!res.ok) {
+      alert(res.data.error || "Impossible d'activer le pilotage.");
+    }
+  }
+  btnArm.addEventListener("click", requestArm);
+  btnArmBanner.addEventListener("click", requestArm);
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+      e.preventDefault();
+      apiPost("/api/estop", { reason: "ARRÊT D'URGENCE (touche Espace)" });
+    }
+  });
+
+  document.querySelectorAll("#profile-buttons .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => apiPost("/api/profile", { profile_id: btn.dataset.profile }));
+  });
+
+  document.querySelectorAll("#mode-buttons .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => apiPost("/api/mode", { mode: btn.dataset.mode }));
+  });
+
+  gripperSlider.addEventListener("pointerdown", () => draggingSlider.add("gripper"));
+  gripperSlider.addEventListener("pointerup", () => draggingSlider.delete("gripper"));
+  gripperSlider.addEventListener("input", () => {
+    if (!latest || !latest.control_armed) return;
+    const val = Number(gripperSlider.value) / 100;
+    gripperVal.textContent = `${(val * 70).toFixed(1)} mm (${gripperSlider.value} %)`;
+    wsSend({ action: "set_gripper", gripper: val });
+  });
+
+  document.querySelectorAll(".gripper-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      apiPost("/api/gripper", { action: btn.dataset.gripAction });
+    });
+  });
+
+  sliderGripSpeed.addEventListener("pointerdown", () => draggingSlider.add("grip_speed"));
+  sliderGripSpeed.addEventListener("pointerup", () => draggingSlider.delete("grip_speed"));
+  sliderGripSpeed.addEventListener("input", () => {
+    valGripSpeed.textContent = `${sliderGripSpeed.value} mm/s`;
+  });
+  sliderGripSpeed.addEventListener("change", () => {
+    draggingSlider.delete("grip_speed");
+    apiPost("/api/gripper", { speed_mms: Number(sliderGripSpeed.value) });
+  });
+
+  sliderGripEffort.addEventListener("pointerdown", () => draggingSlider.add("grip_effort"));
+  sliderGripEffort.addEventListener("pointerup", () => draggingSlider.delete("grip_effort"));
+  sliderGripEffort.addEventListener("input", () => {
+    valGripEffort.textContent = `${Number(sliderGripEffort.value).toFixed(1)}`;
+  });
+  sliderGripEffort.addEventListener("change", () => {
+    draggingSlider.delete("grip_effort");
+    apiPost("/api/gripper", { effort_limit: Number(sliderGripEffort.value) });
+  });
+
+  function bindLimitSlider(el, key, labelEl, suffix, transform) {
+    el.addEventListener("pointerdown", () => draggingSlider.add(key));
+    el.addEventListener("pointerup", () => draggingSlider.delete(key));
+    el.addEventListener("input", () => {
+      labelEl.textContent = `${el.value}${suffix}`;
+    });
+    el.addEventListener("change", () => {
+      draggingSlider.delete(key);
+      apiPost("/api/limits", transform(Number(el.value)));
+    });
+  }
+
+  bindLimitSlider(sliderSpeed, "speed", valSpeed, " %", (v) => ({ speed_scale: v / 100 }));
+  bindLimitSlider(sliderTorque, "torque", valTorque, " %", (v) => ({ torque_scale: v / 100 }));
+  bindLimitSlider(sliderStiff, "stiff", valStiff, " %", (v) => ({ stiffness_scale: v / 100 }));
+  bindLimitSlider(sliderZmin, "zmin", valZmin, " cm", (v) => ({ z_min_m: v / 100 }));
+
+  chkCollision.addEventListener("change", () => {
+    apiPost("/api/limits", { collision_stop_enabled: chkCollision.checked });
+  });
+
+  function openModal() {
+    connError.classList.add("hidden");
+    connModal.classList.remove("hidden");
+  }
+  function closeModal() {
+    connModal.classList.add("hidden");
+  }
+  document.getElementById("btn-open-conn").addEventListener("click", openModal);
+  document.getElementById("btn-close-conn").addEventListener("click", closeModal);
+  document.getElementById("btn-cancel-conn").addEventListener("click", closeModal);
+
+  document.querySelectorAll("#driver-tabs .tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedDriverTab = btn.dataset.driver;
+      document.querySelectorAll("#driver-tabs .tab-btn").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      ["p7_grpc", "p7_dds", "simulation"].forEach((id) => {
+        document.getElementById(`form-${id}`).classList.toggle("hidden", id !== selectedDriverTab);
+      });
+      connError.classList.add("hidden");
+    });
+  });
+
+  document.getElementById("btn-apply-conn").addEventListener("click", async () => {
+    connError.classList.add("hidden");
+    const payload = { driver: selectedDriverTab };
+    if (selectedDriverTab === "p7_grpc") {
+      payload.host = document.getElementById("inp-grpc-host").value.trim() || "192.168.25.201";
+      payload.port = Number(document.getElementById("inp-grpc-port").value) || 50071;
+    } else if (selectedDriverTab === "p7_dds") {
+      payload.domain_id = Number(document.getElementById("inp-dds-domain").value) || 0;
+      payload.side = document.getElementById("inp-dds-side").value;
+    }
+    const { ok, data } = await apiPost("/api/connect", payload);
+    if (!ok) {
+      connError.textContent = data.error || "Impossible de se connecter.";
+      connError.classList.remove("hidden");
+    } else {
+      closeModal();
+    }
+  });
+
+  fetch("/api/state")
+    .then((r) => r.json())
+    .then((snap) => applySnapshot(snap))
+    .catch(() => {});
+  connectWS();
+  requestAnimationFrame(renderCanvas);
+})();

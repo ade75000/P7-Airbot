@@ -1,0 +1,11 @@
+2026-12-05 21:51:59.199 | WARNING  | acquire_control      | [CLIENT] acquire_control failed: <_InactiveRpcError of RPC that terminated with:
+	status = StatusCode.PERMISSION_DENIED
+	details = "default source is not allowed to preempt"
+	debug_error_string = "PERMISSION_DENIED:default source is not allowed to preempt"
+>
+2026-12-05 21:51:59.199 | WARNING  | acquire_control      | [CLIENT] acquire_control failed: <_InactiveRpcError of RPC that terminated with:
+	status = StatusCode.RESOURCE_EXHAUSTED
+	details = "controller already held; preempt was not requested"
+	debug_error_string = "RESOURCE_EXHAUSTED:controller already held; preempt was not requested"
+>
+2026-12-05 21:51:59.199 | WARNING  | wrapper              | [CLIENT] no control lease, reject: switch_controller

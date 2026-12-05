@@ -1,0 +1,407 @@
+"""Automated tests for 7-DOF AIRBOT P7 safety supervisor, arm-p7-sdk read-only/arm gating, and HTTP/WS API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, List
+import urllib.error
+import urllib.request
+
+import uvicorn
+import websockets
+
+from backend.controller import RobotController
+from backend.drivers import AirbotP7Driver
+from backend.kinematics import NUM_JOINTS
+from backend.safety import SafetyLimits, SafetySupervisor
+from backend.server import create_app
+
+
+@dataclass
+class _FakeServiceState:
+    fsm_state: str = "IDLE"
+    controller_state: str = "idle"
+    service_state: bool = True
+    valid: bool = True
+
+
+@dataclass
+class _FakeJointState:
+    angles: List[float]
+    velocities: List[float]
+    efforts: List[float]
+
+
+@dataclass
+class _FakeMotorState:
+    motor_temperatures: List[float]
+    error_ids: List[int]
+
+
+@dataclass
+class _FakeFirmware:
+    arm_sn: str = "P7-TEST-1234"
+    eef_type: str = "G2P"
+    eef_dof: int = 1
+
+
+@dataclass
+class _FakeEEFJointState:
+    eef_pos: List[float]
+    eef_vel: List[float]
+    eef_eff: List[float]
+
+
+@dataclass
+class _FakeEEFMotorState:
+    eef_motor_temp: List[float]
+    eef_error_id: List[int]
+
+
+class FakeP7Client:
+    """Mock of `arm_p7_sdk.AirbotClient` recording every SDK call to prove read-only safety."""
+
+    def __init__(self) -> None:
+        self.calls: List[str] = []
+        self.moved: bool = False
+        self.control_acquired: bool = False
+        self.controller_state: str = "idle"
+        self.fsm_state: str = "IDLE"
+        self.last_speeds: List[float] = []
+        self.last_move_opts: Any = None
+        self.last_eef_pos: List[float] = []
+        self.last_eef_opts: Any = None
+        self.last_eef_speed: float = 0.0
+        self.eef_mode: str = "idle"
+        self.eef_pos_mm: float = 0.0
+        self.q = [0.0, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0]
+
+    def get_service_state(self) -> _FakeServiceState:
+        self.calls.append("get_service_state")
+        return _FakeServiceState(
+            fsm_state=self.fsm_state,
+            controller_state=self.controller_state,
+            service_state=True,
+            valid=True,
+        )
+
+    def get_firmware_info(self) -> _FakeFirmware:
+        self.calls.append("get_firmware_info")
+        return _FakeFirmware()
+
+    def get_arm_joint_state(self) -> _FakeJointState:
+        return _FakeJointState(
+            angles=list(self.q),
+            velocities=[0.0] * NUM_JOINTS,
+            efforts=[0.5] * NUM_JOINTS,
+        )
+
+    def get_arm_motor_state(self) -> _FakeMotorState:
+        return _FakeMotorState(
+            motor_temperatures=[32.0] * NUM_JOINTS,
+            error_ids=[0] * NUM_JOINTS,
+        )
+
+    def get_eef_joint_state(self) -> _FakeEEFJointState:
+        return _FakeEEFJointState(
+            eef_pos=[self.eef_pos_mm],
+            eef_vel=[0.0],
+            eef_eff=[0.4],
+        )
+
+    def get_eef_motor_state(self) -> _FakeEEFMotorState:
+        return _FakeEEFMotorState(
+            eef_motor_temp=[30.5],
+            eef_error_id=[0],
+        )
+
+    def get_eef_mode(self) -> dict:
+        return {"has_eef": True, "current_mode": self.eef_mode}
+
+    def switch_eef_control_mode(self, target_mode: Any, timeout_ms: int = 3000) -> bool:
+        self.calls.append(f"switch_eef_control_mode:{target_mode}")
+        self.eef_mode = str(target_mode)
+        return True
+
+    def set_eef_speed(self, speed: float) -> bool:
+        self.calls.append("set_eef_speed")
+        self.last_eef_speed = float(speed)
+        return True
+
+    def move_eef(self, pos: List[float], options: Any = None, timeout_ms: int = 500) -> bool:
+        self.calls.append("move_eef")
+        self.last_eef_pos = list(pos)
+        self.last_eef_opts = options
+        self.eef_pos_mm = float(pos[0])
+        return True
+
+    def clear_eef_motor_err(self) -> bool:
+        self.calls.append("clear_eef_motor_err")
+        return True
+
+    def get_end_pose(self) -> Any:
+        return None
+
+    def acquire_control(self, lease_ms: int = 15000, renew_period_s: float = 5.0) -> bool:
+        self.calls.append("acquire_control")
+        self.control_acquired = True
+        self.fsm_state = "RUNNING"
+        return True
+
+    def release_control(self) -> None:
+        self.calls.append("release_control")
+        self.control_acquired = False
+        self.fsm_state = "IDLE"
+
+    def switch_controller(self, controller: Any, timeout_ms: int = 5000) -> bool:
+        self.calls.append(f"switch_controller:{controller}")
+        self.controller_state = str(controller)
+        return True
+
+    def set_arm_speed(self, speeds: List[float]) -> bool:
+        self.calls.append("set_arm_speed")
+        self.last_speeds = list(speeds)
+        return True
+
+    def move_joint(self, q: List[float], options: Any = None, timeout_ms: int = 500) -> bool:
+        self.calls.append("move_joint")
+        self.moved = True
+        self.last_move_opts = options
+        self.q = list(q)
+        return True
+
+    def set_arm_emergency_stop(self, mode: bool) -> bool:
+        self.calls.append(f"set_arm_emergency_stop:{mode}")
+        if mode:
+            self.fsm_state = "ESTOP"
+            self.controller_state = "idle"
+        return True
+
+    def clear_error(self) -> bool:
+        self.calls.append("clear_error")
+        return True
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+def test_7dof_velocity_and_acceleration_clamping():
+    sup = SafetySupervisor(SafetyLimits())
+    sup.apply_profile("debutant")
+    dt = 0.02
+    q_curr = [0.0, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0]
+    q_goal = [1.5, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0]
+
+    cmd = sup.compute_safe_position_command(q_curr, q_goal, dt)
+    assert len(cmd.q_cmd) == 7
+    assert cmd.clamped_velocity
+    assert abs(cmd.v_cmd[0]) <= sup.limits.effective_max_vel()[0] + 1e-6
+
+
+def test_7dof_torque_window_and_collision_trip():
+    sup = SafetySupervisor(SafetyLimits())
+    sup.apply_profile("debutant")
+    eff_t = sup.limits.effective_max_torque()
+    assert len(eff_t) == 7
+
+    tripped, reason, _ = sup.check_torque_and_collision([0.5] * 7)
+    assert not tripped and reason is None
+
+    over = [0.5] * 7
+    over[1] = eff_t[1] * 1.25
+    tripped, reason, _ = sup.check_torque_and_collision(over)
+    assert tripped
+    assert "J2" in (reason or "")
+    assert sup.collision_tripped
+    assert not sup.is_safe_to_move
+
+
+def test_p7_driver_strictly_readonly_on_connect_and_safe_on_arm():
+    fake = FakeP7Client()
+    drv = AirbotP7Driver(
+        backend="grpc",
+        host="192.168.25.201",
+        port=50071,
+        client_factory=lambda: fake,
+    )
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+
+    # 1) After connect + 20 control loop ticks: MUST NOT acquire control, switch controller, or move!
+    assert ctrl.control_armed is False
+    for _ in range(20):
+        ctrl.step_once(0.02)
+    assert fake.moved is False
+    assert "acquire_control" not in fake.calls
+    assert "move_joint" not in fake.calls
+    assert not any(c.startswith("switch_controller") for c in fake.calls)
+
+    # 2) Motion commands while disarmed MUST be rejected
+    try:
+        ctrl.apply_pose("gauche")
+        assert False, "Expected RuntimeError when disarmed"
+    except RuntimeError:
+        pass
+    assert fake.moved is False
+
+    # 3) Explicit arming acquires lease, sets speed limits, and allows torque-capped motion
+    ctrl.arm_control()
+    assert ctrl.control_armed is True
+    assert "acquire_control" in fake.calls
+    assert "set_arm_speed" in fake.calls
+    assert len(fake.last_speeds) == 7
+
+    ctrl.apply_pose("gauche")
+    ctrl.step_once(0.02)
+    assert fake.moved is True
+    assert fake.last_move_opts is not None
+    assert len(fake.last_move_opts["eff"]) == 7
+
+    # 4) Disarm returns to idle and releases control lease
+    ctrl.disarm_control()
+    assert ctrl.control_armed is False
+    assert "release_control" in fake.calls
+    assert any("idle" in c for c in fake.calls if c.startswith("switch_controller"))
+
+
+def test_obstacle_simulation_triggers_collision_stop_7dof():
+    ctrl = RobotController()
+    assert ctrl.state.q and len(ctrl.state.q) == 7
+    ctrl.inject_obstacle(joint_index=1)
+    for _ in range(15):
+        ctrl.step_once(0.02)
+        if ctrl.supervisor.collision_tripped:
+            break
+    assert ctrl.supervisor.collision_tripped
+    assert not ctrl.control_armed
+    ctrl.reset_faults()
+    assert ctrl.supervisor.is_safe_to_move
+    assert ctrl.control_armed
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode("utf-8"))
+
+
+def test_http_and_websocket_api_7dof():
+    port = _find_free_port()
+    app = create_app(RobotController())
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(40):
+        try:
+            code, snap = _http_json(f"{base}/api/state")
+            if code == 200:
+                break
+        except Exception:
+            time.sleep(0.05)
+
+    try:
+        assert snap["state"]["num_joints"] == 7
+        assert len(snap["state"]["q"]) == 7
+        assert snap["control_armed"] is True
+
+        # Disarm -> pose command must be rejected with 400
+        code, res = _http_json(f"{base}/api/disarm", "POST", {})
+        assert code == 200 and res["snapshot"]["control_armed"] is False
+
+        code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})
+        assert code == 400 and res["ok"] is False
+
+        # Arm -> pose command succeeds
+        code, res = _http_json(f"{base}/api/arm", "POST", {})
+        assert code == 200 and res["snapshot"]["control_armed"] is True
+
+        code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})
+        assert code == 200 and res["ok"] is True
+
+        # Gripper API: open / speed & effort limits / half / close / idle
+        code, res = _http_json(f"{base}/api/gripper", "POST", {"speed_mms": 80, "effort_limit": 4.5})
+        assert code == 200 and res["snapshot"]["state"]["gripper_limits"]["max_speed_mms"] == 80.0
+        assert res["snapshot"]["state"]["gripper_limits"]["max_effort"] == 4.5
+
+        code, res = _http_json(f"{base}/api/gripper", "POST", {"action": "open"})
+        assert code == 200 and res["snapshot"]["state"]["target_gripper"] == 1.0
+
+        code, res = _http_json(f"{base}/api/gripper", "POST", {"action": "idle"})
+        assert code == 200 and res["snapshot"]["state"]["eef_mode"] == "idle"
+
+        # E-Stop & Reset
+        code, res = _http_json(f"{base}/api/estop", "POST", {})
+        assert code == 200 and res["snapshot"]["safety"]["estop_active"] is True
+        code, res = _http_json(f"{base}/api/reset", "POST", {})
+        assert code == 200 and res["snapshot"]["safety"]["safe_to_move"] is True
+
+        # WebSocket snapshot has 7 joints
+        async def check_ws():
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
+                first = json.loads(await ws.recv())
+                assert len(first["state"]["q"]) == 7
+
+        asyncio.run(check_ws())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=3)
+
+
+def test_p7_gripper_readonly_then_armed_csp():
+    fake = FakeP7Client()
+    drv = AirbotP7Driver(
+        backend="grpc",
+        host="192.168.25.201",
+        port=50071,
+        client_factory=lambda: fake,
+    )
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+
+    # Connect must NOT switch EEF mode or move gripper
+    assert "move_eef" not in fake.calls
+    assert not any(c.startswith("switch_eef_control_mode") for c in fake.calls)
+    assert ctrl.state.eef_detected is True
+    assert ctrl.state.eef_dof == 1
+
+    # Disarmed gripper command must be rejected
+    try:
+        ctrl.handle_gripper_command({"action": "open"})
+        assert False, "Expected RuntimeError when disarmed"
+    except RuntimeError:
+        pass
+    assert "move_eef" not in fake.calls
+
+    # Arm, adjust gripper limits, open -> switches EEF to csp, sets speed & effort ceiling
+    ctrl.arm_control()
+    ctrl.handle_gripper_command({"speed_mms": 65, "effort_limit": 4.0})
+    ctrl.handle_gripper_command({"action": "open"})
+    assert "switch_eef_control_mode:csp" in fake.calls
+    assert fake.last_eef_speed == 65.0
+    assert fake.last_eef_pos == [70.0]
+    assert fake.last_eef_opts["eff"] == [4.0]
+
+    # Disarm must return EEF to idle
+    ctrl.disarm_control()
+    assert "switch_eef_control_mode:idle" in fake.calls

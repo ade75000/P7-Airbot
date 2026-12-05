@@ -1,0 +1,637 @@
+"""50 Hz safety-supervised 7-DOF control loop for AIRBOT P7 (`arm-p7-sdk` 1.2.8 & Simulation)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Deque, Dict, List, Optional
+
+from .drivers import (
+    AirbotP7Driver,
+    RobotDriver,
+    RobotState,
+    SimDriver,
+)
+from .kinematics import JOINT_NAMES_FR, NUM_JOINTS, forward_kinematics
+from .safety import SAFETY_PROFILES, SafetyLimits, SafetySupervisor
+
+
+SAFE_POSES: Dict[str, Dict[str, Any]] = {
+    "accueil": {
+        "name": "Accueil (Prêt)",
+        "description": "Position haute et dégagée au-dessus de la table",
+        "q": [0.0, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0],
+    },
+    "repos": {
+        "name": "Zéro doux",
+        "description": "Position articulaire neutre proche du zéro",
+        "q": [0.0, -0.15, 0.0, -0.35, 0.0, 0.10, 0.0],
+    },
+    "observation": {
+        "name": "Observation",
+        "description": "Bras légèrement avancé vers la zone de travail",
+        "q": [0.0, -0.75, 0.0, -1.35, 0.0, 0.45, 0.0],
+    },
+    "gauche": {
+        "name": "Zone Gauche",
+        "description": "Rotation douce vers la gauche (+30°)",
+        "q": [0.52, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0],
+    },
+    "droite": {
+        "name": "Zone Droite",
+        "description": "Rotation douce vers la droite (-30°)",
+        "q": [-0.52, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0],
+    },
+    "replie": {
+        "name": "Replié (Rangement)",
+        "description": "Encombrement minimal pour laisser passer les personnes",
+        "q": [0.0, -1.25, 0.0, -1.95, 0.0, -0.35, 0.0],
+    },
+}
+
+
+@dataclass
+class SafetyEvent:
+    timestamp: str
+    level: str  # info | warn | danger
+    message: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "timestamp": self.timestamp,
+            "level": self.level,
+            "message": self.message,
+        }
+
+
+class RobotController:
+    """Owns the active 7-DOF RobotDriver, SafetySupervisor, arming gate, and 50 Hz loop."""
+
+    LOOP_HZ = 50.0
+
+    def __init__(
+        self,
+        driver: Optional[RobotDriver] = None,
+        *,
+        endpoint_label: Optional[str] = None,
+        auto_arm_sim: bool = True,
+    ) -> None:
+        self.driver: RobotDriver = driver or SimDriver()
+        self.driver.connect()
+        self.supervisor = SafetySupervisor(SafetyLimits())
+
+        # CRITICAL SAFETY RULE: real hardware ALWAYS starts in read-only (disarmed) mode
+        self.control_armed: bool = False
+        if self.driver.driver_type == "simulation" and auto_arm_sim:
+            self.driver.acquire_control()
+            self.control_armed = True
+
+        self.control_mode: str = "position_mit"  # position_mit | velocity | gravity_comp
+        default_ep = (
+            "Simulateur physique local 7 axes (P7)"
+            if self.driver.driver_type == "simulation"
+            else f"AIRBOT P7 ({self.driver.driver_type})"
+        )
+        self.connection_info: Dict[str, Any] = {
+            "driver": self.driver.driver_type,
+            "endpoint": endpoint_label or default_ep,
+            "connected": True,
+        }
+
+        state = self.driver.read_state()
+        self.state: RobotState = state
+        self.target_q: List[float] = list(state.q)
+        self.target_v: List[float] = [0.0] * NUM_JOINTS
+        self.target_gripper: float = state.gripper_ratio
+        self.gripper_max_speed_mms: float = 50.0
+        self.gripper_max_effort: float = 3.0
+
+        self.torque_ratios: List[float] = [0.0] * NUM_JOINTS
+        self.velocity_ratios: List[float] = [0.0] * NUM_JOINTS
+        self.active_clamps: Dict[str, bool] = {
+            "velocity": False,
+            "torque_window": False,
+            "joint_bounds": False,
+            "z_floor": False,
+        }
+
+        self.events: Deque[SafetyEvent] = deque(maxlen=60)
+        self._last_z_warn_tick = -999
+        self._tick_count = 0
+        self._running = False
+        self._task: Optional[asyncio.Task] = None
+        self._listeners: set = set()
+
+        if self.driver.driver_type == "simulation":
+            self.log_event(
+                "info",
+                "Interface AIRBOT P7 prête en mode Simulation 7 axes (profil « Débutant · Ultra-doux »).",
+            )
+        else:
+            self.log_event(
+                "info",
+                f"Connecté en LECTURE SEULE à {self.connection_info['endpoint']} "
+                f"(FSM={state.fsm_state}, contrôleur={state.controller_state}). Aucun mouvement actif.",
+            )
+
+    def log_event(self, level: str, message: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.events.appendleft(SafetyEvent(timestamp=ts, level=level, message=message))
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        self.driver.disconnect()
+
+    def arm_control(self) -> None:
+        """Explicitly acquire P7 control lease and enable torque/velocity-limited motion."""
+        if not self.supervisor.is_safe_to_move:
+            raise RuntimeError("Réarmez d'abord la sécurité avant d'activer le pilotage.")
+        if self.control_armed:
+            return
+        # Sync target to current position BEFORE acquiring control so there is zero jump
+        self.state = self.driver.read_state()
+        self.target_q = list(self.state.q)
+        self.target_v = [0.0] * NUM_JOINTS
+
+        self.driver.acquire_control()
+        self.driver.apply_speed_limits(self.supervisor.limits.effective_max_vel())
+        self.control_armed = True
+        self.control_mode = "position_mit"
+        self.log_event(
+            "warn",
+            "Pilotage ACTIVÉ (bail de contrôle acquis, vitesse et couple plafonnés). Gardez l'arrêt d'urgence à portée.",
+        )
+
+    def disarm_control(self) -> None:
+        """Switch P7 back to IDLE and release control lease (read-only observation mode)."""
+        self.target_v = [0.0] * NUM_JOINTS
+        self.driver.release_control()
+        self.control_armed = False
+        self.control_mode = "position_mit"
+        self.state = self.driver.read_state()
+        self.target_q = list(self.state.q)
+        self.log_event(
+            "info",
+            "Contrôle relâché : retour en mode Lecture seule (IDLE · aucun mouvement).",
+        )
+
+    def step_once(self, dt: float = 0.02) -> Dict[str, Any]:
+        """Execute a single safety-supervised control tick."""
+        self._tick_count += 1
+        self.state = self.driver.read_state()
+
+        tripped, reason, torque_ratios = self.supervisor.check_torque_and_collision(
+            self.state.torque, self.state.external_torque
+        )
+        self.torque_ratios = torque_ratios
+
+        eff_vel = self.supervisor.limits.effective_max_vel()
+        self.velocity_ratios = [
+            round(abs(self.state.v[i]) / max(eff_vel[i], 1e-6), 3) for i in range(NUM_JOINTS)
+        ]
+
+        if tripped and reason:
+            self.driver.emergency_stop()
+            self.control_armed = False
+            self.target_q = list(self.state.q)
+            self.target_v = [0.0] * NUM_JOINTS
+            self.log_event("danger", reason)
+
+        # HARD READ-ONLY GATE: if disarmed, NEVER send any motion command to the driver!
+        if not self.control_armed or self.supervisor.estop_active or self.supervisor.collision_tripped:
+            self.target_q = list(self.state.q)
+            self.target_v = [0.0] * NUM_JOINTS
+            if self.driver.driver_type == "simulation":
+                # Keep simulator physics ticking passively for visual damping/cooling
+                self.driver.send_servo_joint(
+                    self.state.q,
+                    [0.0] * NUM_JOINTS,
+                    [0.0] * NUM_JOINTS,
+                    self.supervisor.limits.effective_kd(),
+                    self.supervisor.limits.effective_max_torque(),
+                )
+            self.active_clamps = {
+                "velocity": False,
+                "torque_window": False,
+                "joint_bounds": False,
+                "z_floor": False,
+            }
+        elif self.control_mode == "gravity_comp":
+            self.target_q = list(self.state.q)
+            self.target_v = [0.0] * NUM_JOINTS
+            if self.driver.driver_type == "simulation":
+                self.driver.send_servo_joint(
+                    self.state.q,
+                    [0.0] * NUM_JOINTS,
+                    [0.0] * NUM_JOINTS,
+                    self.supervisor.limits.effective_kd(),
+                    self.supervisor.limits.effective_max_torque(),
+                )
+            self.active_clamps = {
+                "velocity": False,
+                "torque_window": False,
+                "joint_bounds": False,
+                "z_floor": False,
+            }
+        elif self.control_mode == "velocity":
+            cmd = self.supervisor.compute_safe_velocity_command(
+                self.state.q, self.target_v, dt
+            )
+            self.driver.send_servo_joint(
+                cmd.q_cmd, cmd.v_cmd, cmd.kp, cmd.kd, cmd.torque_limit
+            )
+            self.target_q = list(self.state.q)
+            self.active_clamps = {
+                "velocity": cmd.clamped_velocity,
+                "torque_window": cmd.clamped_torque_window,
+                "joint_bounds": cmd.clamped_joint_bounds,
+                "z_floor": cmd.blocked_z_floor,
+            }
+            if cmd.blocked_z_floor and (self._tick_count - self._last_z_warn_tick) > 40:
+                self._last_z_warn_tick = self._tick_count
+                self.log_event(
+                    "warn",
+                    f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — mouvement vers le bas bloqué.",
+                )
+        else:
+            cmd = self.supervisor.compute_safe_position_command(
+                self.state.q, self.target_q, dt
+            )
+            self.driver.send_servo_joint(
+                cmd.q_cmd, cmd.v_cmd, cmd.kp, cmd.kd, cmd.torque_limit
+            )
+            self.active_clamps = {
+                "velocity": cmd.clamped_velocity,
+                "torque_window": cmd.clamped_torque_window,
+                "joint_bounds": cmd.clamped_joint_bounds,
+                "z_floor": cmd.blocked_z_floor,
+            }
+            if cmd.blocked_z_floor and (self._tick_count - self._last_z_warn_tick) > 40:
+                self._last_z_warn_tick = self._tick_count
+                self.log_event(
+                    "warn",
+                    f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — consigne bloquée pour protéger la table.",
+                )
+
+        return self.get_snapshot()
+
+    async def _loop(self) -> None:
+        dt = 1.0 / self.LOOP_HZ
+        while self._running:
+            t0 = asyncio.get_running_loop().time()
+            try:
+                snapshot = self.step_once(dt)
+            except Exception as exc:
+                self.log_event("danger", f"Erreur boucle de contrôle : {exc}")
+                snapshot = self.get_snapshot()
+
+            if self._tick_count % 2 == 0 and self._listeners:
+                dead = []
+                for ws in list(self._listeners):
+                    try:
+                        await ws.send_json(snapshot)
+                    except Exception:
+                        dead.append(ws)
+                for ws in dead:
+                    self._listeners.discard(ws)
+
+            elapsed = asyncio.get_running_loop().time() - t0
+            await asyncio.sleep(max(0.002, dt - elapsed))
+
+    def _ensure_armed(self) -> None:
+        if not self.control_armed:
+            raise RuntimeError(
+                "Mode Lecture seule actif : cliquez sur « Activer le pilotage » avant d'envoyer une consigne."
+            )
+        if not self.supervisor.is_safe_to_move:
+            raise RuntimeError("Réarmez d'abord la sécurité avant de déplacer le bras.")
+
+    def set_target_joint_q(self, q: List[float]) -> None:
+        if len(q) != NUM_JOINTS:
+            raise ValueError(f"{NUM_JOINTS} angles articulaires requis pour l'AIRBOT P7")
+        self._ensure_armed()
+        if self.control_mode != "position_mit":
+            self.set_mode("position_mit")
+        lower = self.supervisor.limits.soft_lower()
+        upper = self.supervisor.limits.soft_upper()
+        self.target_q = [min(max(float(q[i]), lower[i]), upper[i]) for i in range(NUM_JOINTS)]
+
+    def set_target_joint_v(self, v: List[float]) -> None:
+        if len(v) != NUM_JOINTS:
+            raise ValueError(f"{NUM_JOINTS} vitesses articulaires requises pour l'AIRBOT P7")
+        self._ensure_armed()
+        if self.control_mode != "velocity":
+            self.set_mode("velocity")
+        self.target_v = [float(x) for x in v]
+
+    def set_gripper(
+        self,
+        value: float,
+        *,
+        effort_limit: Optional[float] = None,
+        speed_mms: Optional[float] = None,
+    ) -> None:
+        self._ensure_armed()
+        if effort_limit is not None:
+            self.gripper_max_effort = max(0.5, min(15.0, float(effort_limit)))
+        if speed_mms is not None:
+            self.gripper_max_speed_mms = max(10.0, min(200.0, float(speed_mms)))
+        self.target_gripper = max(0.0, min(1.0, float(value)))
+        self.driver.set_gripper(
+            self.target_gripper,
+            effort_limit=self.gripper_max_effort,
+            speed_mms=self.gripper_max_speed_mms,
+        )
+
+    def handle_gripper_command(self, payload: Dict[str, Any]) -> None:
+        """Handle structured gripper commands (open/half/close/idle/clear_error/limits/target_mm)."""
+        if "speed_mms" in payload:
+            self.gripper_max_speed_mms = max(10.0, min(200.0, float(payload["speed_mms"])))
+        if "effort_limit" in payload:
+            self.gripper_max_effort = max(0.5, min(15.0, float(payload["effort_limit"])))
+
+        action = payload.get("action")
+        if action == "idle":
+            self.driver.set_gripper_idle()
+            self.log_event("info", "Pince relâchée en mode IDLE (aucune force de serrage active).")
+            return
+        if action == "clear_error":
+            self.driver.clear_gripper_error()
+            self.log_event("info", "Demande d'effacement des erreurs moteur de la pince envoyée.")
+            return
+        if action == "open":
+            self.set_gripper(1.0)
+            self.log_event(
+                "info",
+                f"Ouverture pince (70 mm · vitesse ≤ {self.gripper_max_speed_mms:.0f} mm/s · effort ≤ {self.gripper_max_effort:.1f}).",
+            )
+            return
+        if action == "half":
+            self.set_gripper(0.5)
+            self.log_event("info", "Pince réglée à mi-ouverture (35 mm).")
+            return
+        if action == "close":
+            self.set_gripper(0.0)
+            self.log_event(
+                "info",
+                f"Fermeture douce pince (0 mm · vitesse ≤ {self.gripper_max_speed_mms:.0f} mm/s · effort ≤ {self.gripper_max_effort:.1f}).",
+            )
+            return
+
+        if "target_mm" in payload:
+            ratio = max(0.0, min(1.0, float(payload["target_mm"]) / 70.0))
+            self.set_gripper(ratio)
+        elif "ratio" in payload:
+            self.set_gripper(float(payload["ratio"]))
+        elif "speed_mms" in payload or "effort_limit" in payload:
+            self.log_event(
+                "info",
+                f"Limites pince : vitesse ≤ {self.gripper_max_speed_mms:.0f} mm/s, effort ≤ {self.gripper_max_effort:.1f}.",
+            )
+
+    def apply_pose(self, pose_id: str) -> None:
+        if pose_id not in SAFE_POSES:
+            raise ValueError(f"Position inconnue: {pose_id}")
+        self._ensure_armed()
+        pose = SAFE_POSES[pose_id]
+        self.set_target_joint_q(list(pose["q"]))
+        self.log_event("info", f"Déplacement doux vers la position « {pose['name']} ».")
+
+    def set_profile(self, profile_id: str) -> None:
+        profile = self.supervisor.apply_profile(profile_id)
+        # Keep gripper speed/effort aligned with the chosen safety profile
+        gripper_presets = {
+            "debutant": (50.0, 3.0),
+            "collaboratif": (100.0, 6.0),
+            "atelier": (160.0, 10.0),
+        }
+        if profile_id in gripper_presets:
+            self.gripper_max_speed_mms, self.gripper_max_effort = gripper_presets[profile_id]
+        if self.control_armed:
+            self.driver.apply_speed_limits(self.supervisor.limits.effective_max_vel())
+        self.log_event("info", f"Profil de sécurité appliqué : {profile.name}.")
+
+    def update_limits(self, payload: Dict[str, Any]) -> None:
+        lim = self.supervisor.limits
+        if "speed_scale" in payload:
+            lim.speed_scale = min(max(float(payload["speed_scale"]), 0.1), 1.0)
+        if "torque_scale" in payload:
+            lim.torque_scale = min(max(float(payload["torque_scale"]), 0.2), 1.0)
+        if "stiffness_scale" in payload:
+            lim.stiffness_scale = min(max(float(payload["stiffness_scale"]), 0.2), 1.0)
+        if "z_min_m" in payload:
+            lim.z_min_m = min(max(float(payload["z_min_m"]), 0.0), 0.35)
+        if "collision_stop_enabled" in payload:
+            lim.collision_stop_enabled = bool(payload["collision_stop_enabled"])
+        if "max_vel" in payload and len(payload["max_vel"]) == NUM_JOINTS:
+            lim.max_vel = [min(max(float(v), 0.05), 2.5) for v in payload["max_vel"]]
+        if "max_torque" in payload and len(payload["max_torque"]) == NUM_JOINTS:
+            lim.max_torque = [min(max(float(t), 0.5), 35.0) for t in payload["max_torque"]]
+        if self.control_armed:
+            self.driver.apply_speed_limits(lim.effective_max_vel())
+        self.log_event(
+            "info",
+            f"Limites ajustées : vitesse {int(lim.speed_scale * 100)} %, couple {int(lim.torque_scale * 100)} %, rigidité {int(lim.stiffness_scale * 100)} %.",
+        )
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in ("position_mit", "velocity", "gravity_comp"):
+            raise ValueError(f"Mode inconnu: {mode}")
+        self._ensure_armed()
+        if mode == self.control_mode:
+            return
+        if mode == "gravity_comp":
+            self.driver.enter_gravity_compensation()
+            self.target_v = [0.0] * NUM_JOINTS
+            self.log_event(
+                "info",
+                "Mode Compensation de gravité activé : vous pouvez guider le bras P7 à la main.",
+            )
+        else:
+            if self.control_mode == "gravity_comp":
+                self.driver.exit_gravity_compensation()
+            self.target_q = list(self.state.q)
+            self.target_v = [0.0] * NUM_JOINTS
+            label = "Position sécurisée (Servo/Effort)" if mode == "position_mit" else "Vitesse limitée"
+            self.log_event("info", f"Mode de contrôle : {label}.")
+        self.control_mode = mode
+
+    def trigger_estop(self, reason: Optional[str] = None) -> None:
+        msg = reason or "ARRÊT D'URGENCE déclenché — moteurs freinés."
+        self.supervisor.trigger_estop(msg)
+        self.driver.emergency_stop()
+        self.control_armed = False
+        self.target_q = list(self.state.q)
+        self.target_v = [0.0] * NUM_JOINTS
+        self.log_event("danger", msg)
+
+    def reset_faults(self) -> None:
+        self.driver.reset_error()
+        self.supervisor.reset_faults()
+        self.state = self.driver.read_state()
+        self.target_q = list(self.state.q)
+        self.target_v = [0.0] * NUM_JOINTS
+        if self.driver.driver_type == "simulation":
+            self.driver.acquire_control()
+            self.control_armed = True
+            self.log_event("info", "Sécurité réarmée (Simulation) : prêt à recevoir des consignes.")
+        else:
+            # On real P7, stay safely in IDLE / read-only after reset until user explicitly re-arms
+            self.control_armed = False
+            self.log_event(
+                "info",
+                "Arrêt d'urgence levé : le P7 reste en IDLE (Lecture seule). Cliquez sur « Activer le pilotage » pour reprendre.",
+            )
+
+    def inject_obstacle(self, joint_index: int = 1, torque_nm: Optional[float] = None) -> None:
+        if self.driver.driver_type != "simulation":
+            raise RuntimeError("La simulation d'obstacle n'est disponible qu'en mode Simulation.")
+        eff_t = self.supervisor.limits.effective_max_torque()
+        idx = min(max(int(joint_index), 0), NUM_JOINTS - 1)
+        tau = float(torque_nm) if torque_nm is not None else round(eff_t[idx] * 1.25, 2)
+        self.driver.inject_obstacle(idx, tau)
+        self.log_event(
+            "warn",
+            f"Test contact simulé sur J{idx + 1} ({tau:.2f} N·m) — vérification de l'arrêt surcouple...",
+        )
+
+    def switch_driver(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        kind = str(payload.get("driver", "simulation"))
+        new_driver: RobotDriver
+        endpoint: str
+
+        if kind == "simulation":
+            new_driver = SimDriver()
+            endpoint = "Simulateur physique local 7 axes (P7)"
+        elif kind in ("p7_grpc", "grpc"):
+            host = str(payload.get("host", "192.168.25.201")).strip() or "192.168.25.201"
+            port = int(payload.get("port", 50071))
+            new_driver = AirbotP7Driver(backend="grpc", host=host, port=port)
+            endpoint = f"AIRBOT P7 gRPC ({host}:{port})"
+        elif kind in ("p7_dds", "dds"):
+            domain_id = int(payload.get("domain_id", 0))
+            side = str(payload.get("side", "none")).strip() or "none"
+            new_driver = AirbotP7Driver(backend="dds", domain_id=domain_id, side=side)
+            endpoint = f"AIRBOT P7 DDS (domain={domain_id}, side={side})"
+        else:
+            raise ValueError(f"Transport inconnu: {kind}")
+
+        # Connect in strictly READ-ONLY mode before replacing current driver
+        new_driver.connect()
+
+        old = self.driver
+        self.driver = new_driver
+        old.disconnect()
+
+        self.supervisor.reset_faults()
+        self.state = self.driver.read_state()
+        self.target_q = list(self.state.q)
+        self.target_v = [0.0] * NUM_JOINTS
+        self.control_mode = "position_mit"
+
+        if self.driver.driver_type == "simulation":
+            self.driver.acquire_control()
+            self.control_armed = True
+        else:
+            self.control_armed = False
+
+        self.connection_info = {
+            "driver": self.driver.driver_type,
+            "endpoint": endpoint,
+            "connected": True,
+        }
+        if self.control_armed:
+            self.log_event("info", f"Connecté à : {endpoint}.")
+        else:
+            self.log_event(
+                "info",
+                f"Connecté en LECTURE SEULE à {endpoint} (FSM={self.state.fsm_state}, "
+                f"contrôleur={self.state.controller_state}). Aucun mouvement envoyé.",
+            )
+        return self.connection_info
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        points, fk_tcp = forward_kinematics(self.state.q)
+        _, target_tcp = forward_kinematics(self.target_q)
+        tcp = self.state.tcp_measured if self.state.tcp_measured is not None else fk_tcp
+        return {
+            "connection": self.connection_info,
+            "mode": self.control_mode,
+            "control_armed": self.control_armed,
+            "service": {
+                "fsm_state": self.state.fsm_state,
+                "controller_state": self.state.controller_state,
+                "valid": self.state.service_valid,
+                "arm_sn": self.state.arm_sn,
+                "eef_type": self.state.eef_type,
+            },
+            "safety": {
+                "estop_active": self.supervisor.estop_active,
+                "collision_tripped": self.supervisor.collision_tripped,
+                "safe_to_move": self.supervisor.is_safe_to_move,
+                "trip_reason": self.supervisor.trip_reason,
+                "trip_joint": self.supervisor.trip_joint,
+                "active_clamps": self.active_clamps,
+                "limits": self.supervisor.limits.to_dict(),
+            },
+            "state": {
+                "num_joints": NUM_JOINTS,
+                "q": self.state.q,
+                "v": self.state.v,
+                "torque": self.state.torque,
+                "external_torque": self.state.external_torque,
+                "temperature": self.state.temperature,
+                "error_codes": self.state.error_codes,
+                "gripper": self.state.gripper_ratio,
+                "gripper_mm": self.state.gripper_mm,
+                "gripper_vel_mms": self.state.gripper_vel_mms,
+                "gripper_effort": self.state.gripper_effort,
+                "gripper_temp": self.state.gripper_temp,
+                "gripper_error": self.state.gripper_error,
+                "eef_detected": self.state.eef_detected,
+                "eef_dof": self.state.eef_dof,
+                "eef_mode": self.state.eef_mode,
+                "target_q": [round(x, 4) for x in self.target_q],
+                "target_v": [round(x, 4) for x in self.target_v],
+                "target_gripper": round(self.target_gripper, 3),
+                "gripper_limits": {
+                    "max_speed_mms": self.gripper_max_speed_mms,
+                    "max_effort": self.gripper_max_effort,
+                },
+                "torque_ratios": self.torque_ratios,
+                "velocity_ratios": self.velocity_ratios,
+                "skeleton": points,
+                "tcp": tcp,
+                "target_tcp": target_tcp,
+            },
+            "meta": {
+                "joint_names": JOINT_NAMES_FR,
+                "profiles": {
+                    k: {
+                        "id": v.id,
+                        "name": v.name,
+                        "description": v.description,
+                        "max_vel": v.max_vel,
+                        "max_torque": v.max_torque,
+                    }
+                    for k, v in SAFETY_PROFILES.items()
+                },
+                "poses": SAFE_POSES,
+            },
+            "events": [e.to_dict() for e in list(self.events)[:25]],
+        }
