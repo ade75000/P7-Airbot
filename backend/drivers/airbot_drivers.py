@@ -505,3 +505,196 @@ class AirbotP7Driver(RobotDriver):
         self._eef_csp_ready = False
         self._eef_mode = "idle"
         self._active_controller = "idle"
+
+    def _create_handover_client(self, source_name: str) -> Any:
+        if self._client_factory is not None:
+            try:
+                return self._client_factory(source_name=source_name)
+            except TypeError:
+                return self._client_factory()
+        sdk = self._import_sdk()
+        if self.backend == "grpc":
+            return sdk.AirbotClient(
+                backend="grpc",
+                host=self.host,
+                port=self.port,
+                source_name=source_name,
+                client_name="airbot-p7-reset-idle",
+            )
+        return sdk.AirbotClient(
+            backend="dds",
+            domain_id=self.domain_id,
+            side=self.side,
+            source_name=source_name,
+            client_name="airbot-p7-reset-idle",
+        )
+
+    def reset_to_idle(self, preempt_source: str = "teleoperation") -> dict:
+        """Zero-motion recovery: clear E-Stop/motor errors and switch arm & EEF to IDLE.
+
+        Never sends any motion command. If another client holds the control lease,
+        attempts a guarded handover with `source_name=preempt_source` and `preempt=True`
+        (only calling `switch_controller(idle)` when lease acquisition succeeds).
+        """
+        if self._client is None:
+            raise RuntimeError("Client AIRBOT P7 non connecté.")
+
+        sdk = self._import_sdk() if self._client_factory is None else None
+        idle_ctrl = sdk.Controller.idle if sdk is not None else "idle"
+        idle_eef = sdk.EEFControlMode.idle if sdk is not None else "idle"
+
+        switched = False
+        eef_switched = not self._eef_detected
+        eef_clear_failed = False
+        preempted = False
+
+        # Step 1: Clear software E-Stop & arm/EEF motor errors (zero motion)
+        try:
+            self._client.set_arm_emergency_stop(False)
+        except Exception:
+            pass
+        try:
+            self._client.clear_error()
+        except Exception:
+            pass
+        if self._eef_detected:
+            try:
+                self._client.clear_eef_motor_err()
+            except Exception:
+                eef_clear_failed = True
+
+        # Step 2: Acquire temporary lease (only call switch_controller if lease is held!)
+        had_lease = self._control_acquired
+        got_lease = had_lease
+        if not got_lease:
+            try:
+                got_lease = bool(self._client.acquire_control(lease_ms=10_000, renew_period_s=5.0))
+            except Exception:
+                got_lease = False
+
+        if got_lease:
+            try:
+                switched = bool(self._client.switch_controller(idle_ctrl, timeout_ms=5_000))
+            except Exception:
+                switched = False
+            if self._eef_detected:
+                try:
+                    eef_switched = bool(self._client.switch_eef_control_mode(idle_eef, timeout_ms=3_000))
+                except Exception:
+                    eef_switched = False
+            try:
+                self._client.release_control()
+            except Exception:
+                pass
+        elif preempt_source:
+            # Another client holds the lease: attempt guarded high-priority handover only when explicitly requested
+            ho_client = None
+            try:
+                ho_client = self._create_handover_client(preempt_source)
+                try:
+                    ho_ok = bool(
+                        ho_client.acquire_control(
+                            lease_ms=10_000,
+                            renew_period_s=5.0,
+                            preempt=True,
+                        )
+                    )
+                except TypeError:
+                    ho_ok = bool(ho_client.acquire_control(lease_ms=10_000, renew_period_s=5.0))
+
+                if ho_ok:
+                    preempted = True
+                    try:
+                        ho_client.set_arm_emergency_stop(False)
+                    except Exception:
+                        pass
+                    try:
+                        ho_client.clear_error()
+                    except Exception:
+                        pass
+                    try:
+                        switched = bool(ho_client.switch_controller(idle_ctrl, timeout_ms=5_000))
+                    except Exception:
+                        switched = False
+                    if self._eef_detected:
+                        try:
+                            eef_switched = bool(ho_client.switch_eef_control_mode(idle_eef, timeout_ms=3_000))
+                        except Exception:
+                            eef_switched = False
+                    try:
+                        ho_client.release_control()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                if ho_client is not None and ho_client is not self._client:
+                    try:
+                        ho_client.close()
+                    except Exception:
+                        pass
+
+        self._control_acquired = False
+        self._eef_csp_ready = False
+        if eef_switched:
+            self._eef_mode = "idle"
+        try:
+            real_eef_mode = self._client.get_eef_mode()
+            if isinstance(real_eef_mode, dict):
+                mode_val = real_eef_mode.get("current_mode")
+                if mode_val is not None:
+                    self._eef_mode = str(getattr(mode_val, "value", mode_val)).lower()
+            elif real_eef_mode is not None:
+                self._eef_mode = str(getattr(real_eef_mode, "value", real_eef_mode)).lower()
+        except Exception:
+            pass
+        self._active_controller = "idle"
+
+        # Step 3: Read authoritative fresh state from P7
+        st = self.read_state()
+        is_idle = st.fsm_state.upper() == "IDLE"
+        eef_mode_str = str(st.eef_mode).lower()
+        eef_idle_ok = (not self._eef_detected) or (
+            eef_mode_str == "idle" or (eef_switched and eef_mode_str in ("unknown", ""))
+        )
+        eef_fault_ok = (not self._eef_detected) or (st.gripper_error == 0)
+        overall_ok = is_idle and eef_idle_ok and eef_fault_ok
+
+        if overall_ok:
+            msg = (
+                "Bras AIRBOT P7 remis en IDLE (verrouillé, aucun mouvement)"
+                + (" après reprise du bail." if preempted else ".")
+            )
+        elif st.fsm_state.upper() == "EMERGENCY_STOPPED":
+            msg = (
+                "Le bras reste en EMERGENCY_STOPPED après le reset logiciel : "
+                "vérifiez le bouton d'arrêt d'urgence physique ou redémarrez le contrôleur du bras."
+            )
+        elif is_idle and not eef_fault_ok:
+            msg = (
+                f"Bras en IDLE, mais la pince reste en défaut moteur (code {st.gripper_error})"
+                + (" (clear_eef_motor_err non supporté/échoué)" if eef_clear_failed else "")
+                + " : vérifiez la pince ou redémarrez le contrôleur."
+            )
+        elif is_idle and not eef_idle_ok:
+            msg = (
+                f"Bras en IDLE, mais la pince n'a pas pu repasser en IDLE (mode actuel : {st.eef_mode}) : "
+                "vérifiez la pince ou redémarrez le contrôleur."
+            )
+        else:
+            msg = (
+                f"Impossible de repasser le bras en IDLE (état actuel : FSM={st.fsm_state}, "
+                f"contrôleur={st.controller_state}). Un autre client détient peut-être le bail "
+                "ou un redémarrage physique du bras est nécessaire."
+            )
+        return {
+            "ok": overall_ok,
+            "switched_to_idle": switched or is_idle,
+            "eef_idle": eef_idle_ok,
+            "eef_error": st.gripper_error,
+            "preempted": preempted,
+            "needs_physical_reboot": not overall_ok,
+            "fsm_state": st.fsm_state,
+            "controller_state": st.controller_state,
+            "message": msg,
+        }

@@ -35,6 +35,9 @@
       <button class="btn btn-disarm hidden" id="btn-disarm" title="Repasser en IDLE et relâcher le contrôle">
         Lecture seule (IDLE)
       </button>
+      <button class="btn btn-idle-reset" id="btn-reset-idle" title="Débloquer le bras : efface les erreurs et repasse en IDLE sans mouvement">
+        Reset IDLE
+      </button>
       <button class="btn btn-reset hidden" id="btn-reset">Réarmer</button>
       <button class="btn btn-estop" id="btn-estop" title="Arrêt immédiat (Touche Espace)">
         ARRÊT D'URGENCE
@@ -49,6 +52,15 @@
       <span>Le robot reste en <code>IDLE</code>. Vérifiez la zone, les personnes autour et les limites avant d'activer le pilotage.</span>
     </div>
     <button class="btn btn-arm" id="btn-arm-banner">Activer le pilotage</button>
+  </div>
+
+  <!-- Stuck Controller / Non-IDLE Recovery Banner -->
+  <div class="stuck-banner hidden" id="stuck-banner">
+    <div class="fault-content">
+      <strong id="stuck-title">Bras non disponible (bloqué hors IDLE)</strong>
+      <span id="stuck-reason">Le contrôleur du bras n'est pas en <code>IDLE</code> alors que le pilotage est verrouillé.</span>
+    </div>
+    <button class="btn btn-idle-reset" id="btn-reset-idle-banner">Débloquer → IDLE</button>
   </div>
 
   <!-- Fault Banner (visible when E-Stop or Collision tripped) -->

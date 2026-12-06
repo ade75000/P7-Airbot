@@ -127,6 +127,22 @@ class RobotDriver(ABC):
     def reset_error(self) -> None:
         """Clear E-Stop / motor error state without automatically moving."""
 
+    def reset_to_idle(self, preempt_source: str = "teleoperation") -> dict:
+        """Safe zero-motion recovery: clear faults and switch controller back to IDLE."""
+        self.reset_error()
+        self.release_control()
+        st = self.read_state()
+        is_idle = st.fsm_state.upper() == "IDLE"
+        return {
+            "ok": is_idle,
+            "switched_to_idle": is_idle,
+            "preempted": False,
+            "needs_physical_reboot": not is_idle,
+            "fsm_state": st.fsm_state,
+            "controller_state": st.controller_state,
+            "message": f"État après reset : FSM={st.fsm_state}, contrôleur={st.controller_state}.",
+        }
+
     def inject_obstacle(self, joint_index: Optional[int], torque_nm: float) -> None:
         """Simulation-only helper to test collision / over-torque detection."""
         raise NotImplementedError("Obstacle injection is only available in Simulation mode.")

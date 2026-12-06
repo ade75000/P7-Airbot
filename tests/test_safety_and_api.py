@@ -381,6 +381,14 @@ def test_http_and_websocket_api_7dof():
         assert code == 200 and res["snapshot"]["safety"]["safe_to_move"] is True
         assert res["snapshot"]["control_armed"] is False
 
+        # Reset IDLE endpoint requires explicit confirmation and keeps control locked in IDLE
+        code, res = _http_json(f"{base}/api/reset-idle", "POST", {})
+        assert code == 400 and res["ok"] is False
+        code, res = _http_json(f"{base}/api/reset-idle", "POST", {"confirm": True})
+        assert code == 200 and res["ok"] is True
+        assert res["result"]["fsm_state"] == "IDLE"
+        assert res["snapshot"]["control_armed"] is False
+
         # WebSocket snapshot has 7 joints
         async def check_ws():
             async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
@@ -467,3 +475,116 @@ def test_p7_ptp_mode_readonly_then_armed_planning():
     # Disarm returns to idle
     ctrl.disarm_control()
     assert "switch_controller:idle" in fake.calls
+
+
+def test_p7_reset_to_idle_normal_and_handover_preempt():
+    from types import SimpleNamespace
+
+    # Scenario 1: Another client holds the lease (default acquire fails),
+    # handover client with source_name='teleoperation' preempts and switches to IDLE with zero motion.
+    shared_state = {"fsm": "SERVO_CONTROL", "ctrl": "csp", "hard_estop": False}
+    handover_sources = []
+
+    class StuckClient(FakeP7Client):
+        def __init__(self, source_name: str = "default"):
+            super().__init__()
+            self.source_name = source_name
+
+        def get_service_state(self):
+            return SimpleNamespace(
+                fsm_state=shared_state["fsm"],
+                controller_state=shared_state["ctrl"],
+                valid=True,
+                service_state=True,
+            )
+
+        def acquire_control(self, lease_ms: int = 15000, renew_period_s: float = 5.0, preempt: bool = False) -> bool:
+            self.calls.append(f"acquire:{self.source_name}:preempt={preempt}")
+            if self.source_name == "teleoperation" and preempt:
+                return True
+            return False
+
+        def switch_controller(self, controller, timeout_ms: int = 5000) -> bool:
+            self.calls.append(f"switch_controller:{controller}")
+            if str(controller) == "idle" and not shared_state["hard_estop"]:
+                shared_state["fsm"] = "IDLE"
+                shared_state["ctrl"] = "idle"
+                return True
+            return False
+
+    clients = []
+
+    def factory(source_name: str = "default"):
+        handover_sources.append(source_name)
+        c = StuckClient(source_name=source_name)
+        clients.append(c)
+        return c
+
+    drv = AirbotP7Driver(backend="grpc", host="192.168.25.201", port=50071, client_factory=factory)
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+    assert ctrl.control_armed is False
+    assert ctrl.state.fsm_state == "SERVO_CONTROL"
+
+    res = ctrl.reset_to_idle()
+    assert res["ok"] is True
+    assert res["preempted"] is True
+    assert res["fsm_state"] == "IDLE"
+    assert res["needs_physical_reboot"] is False
+    assert ctrl.control_armed is False
+    assert "teleoperation" in handover_sources
+    # Main client must NEVER have called switch_controller when acquire_control returned False
+    assert not any(c.startswith("switch_controller") for c in clients[0].calls)
+    # Zero motion commands on every client
+    assert all(c.moved is False for c in clients)
+
+    # Scenario 2: Still stuck in EMERGENCY_STOPPED -> reports needs_physical_reboot=True honestly
+    shared_state["hard_estop"] = True
+    shared_state["fsm"] = "EMERGENCY_STOPPED"
+    shared_state["ctrl"] = "idle"
+    res2 = ctrl.reset_to_idle()
+    assert res2["ok"] is False
+    assert res2["needs_physical_reboot"] is True
+    assert res2["fsm_state"] == "EMERGENCY_STOPPED"
+    assert "EMERGENCY_STOPPED" in res2["message"]
+    assert ctrl.control_armed is False
+
+    # Scenario 3: Gripper fails to switch to IDLE or retains a motor fault -> must NOT mask as ok=True
+    class FaultyGripperClient(FakeP7Client):
+        def __init__(self, fail_idle: bool = False, fault_code: int = 0):
+            super().__init__()
+            self.fail_idle = fail_idle
+            self.fault_code = fault_code
+            self.eef_mode = "csp"
+
+        def clear_eef_motor_err(self):
+            raise NotImplementedError("unsupported on gRPC")
+
+        def switch_eef_control_mode(self, mode, timeout_ms: int = 3000) -> bool:
+            if self.fail_idle:
+                return False
+            self.eef_mode = str(mode)
+            return True
+
+        def get_eef_mode(self):
+            return {"has_eef": True, "current_mode": self.eef_mode}
+
+        def get_eef_motor_state(self):
+            return SimpleNamespace(valid=True, eef_temp=[30.0], eef_error_id=[self.fault_code])
+
+    drv_eef_stuck = AirbotP7Driver(
+        backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: FaultyGripperClient(fail_idle=True)
+    )
+    ctrl_eef_stuck = RobotController(drv_eef_stuck, endpoint_label="AIRBOT P7 gRPC")
+    res_eef_stuck = ctrl_eef_stuck.reset_to_idle()
+    assert res_eef_stuck["ok"] is False
+    assert res_eef_stuck["eef_idle"] is False
+    assert res_eef_stuck["needs_physical_reboot"] is True
+
+    drv_eef_err = AirbotP7Driver(
+        backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: FaultyGripperClient(fault_code=42)
+    )
+    ctrl_eef_err = RobotController(drv_eef_err, endpoint_label="AIRBOT P7 gRPC")
+    res_eef_err = ctrl_eef_err.reset_to_idle()
+    assert res_eef_err["ok"] is False
+    assert res_eef_err["eef_error"] == 42
+    assert res_eef_err["needs_physical_reboot"] is True

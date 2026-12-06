@@ -587,10 +587,12 @@ class RobotController:
         self.control_mode = mode
 
     def trigger_estop(self, reason: Optional[str] = None) -> None:
+        self._estop_seq = getattr(self, "_estop_seq", 0) + 1
         msg = reason or "ARRÊT D'URGENCE déclenché — moteurs freinés."
         self.supervisor.trigger_estop(msg)
         self.driver.emergency_stop()
         self.control_armed = False
+        self.ptp_active = False
         self.target_q = list(self.state.q)
         self.target_v = [0.0] * NUM_JOINTS
         self.log_event("danger", msg)
@@ -607,6 +609,38 @@ class RobotController:
             "info",
             "Arrêt d'urgence levé : le bras reste verrouillé (Lecture seule). Cliquez sur « Activer le pilotage » pour reprendre.",
         )
+
+    def reset_to_idle(self, preempt_source: str = "teleoperation") -> Dict[str, Any]:
+        """Safe zero-motion recovery mode: clear faults & return arm/EEF to IDLE (locked)."""
+        # Immediately disarm before blocking SDK calls so step_once() sends zero servo commands during reset
+        estop_seq_before = getattr(self, "_estop_seq", 0)
+        self.control_armed = False
+        self.control_mode = "position_mit"
+        self.ptp_active = False
+        self.target_v = [0.0] * NUM_JOINTS
+
+        result = self.driver.reset_to_idle(preempt_source=preempt_source)
+
+        # Preserve any new E-Stop triggered while reset_to_idle was running
+        if getattr(self, "_estop_seq", 0) != estop_seq_before:
+            result = dict(result)
+            result["ok"] = False
+            result["message"] = (
+                "Arrêt d'urgence déclenché pendant le Reset IDLE — arrêt d'urgence maintenu."
+            )
+        else:
+            self.supervisor.reset_faults()
+
+        self.control_armed = False
+        self.control_mode = "position_mit"
+        self.ptp_active = False
+        self.state = self.driver.read_state()
+        self.target_q = list(self.state.q)
+        self.ptp_target_q = list(self.state.q)
+        self.target_v = [0.0] * NUM_JOINTS
+        level = "info" if result.get("ok") else "warn"
+        self.log_event(level, str(result.get("message", "Reset IDLE exécuté.")))
+        return result
 
     def inject_obstacle(self, joint_index: int = 1, torque_nm: Optional[float] = None) -> None:
         if self.driver.driver_type != "simulation":
