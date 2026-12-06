@@ -265,8 +265,13 @@ class AirbotP7Driver(RobotDriver):
                 gripper_err = int(eef_ms.eef_error_id[0])
 
         tcp_measured = None
+        tcp_orientation_measured = None
         if pose is not None and getattr(pose, "position", None):
             tcp_measured = [round(float(x), 4) for x in pose.position[:3]]
+        if pose is not None and getattr(pose, "orientation", None):
+            ori = [float(x) for x in pose.orientation[:4]]
+            if len(ori) == 4:
+                tcp_orientation_measured = [round(x, 6) for x in ori]
 
         state = RobotState(
             q=q,
@@ -290,6 +295,7 @@ class AirbotP7Driver(RobotDriver):
             arm_sn=self._arm_sn,
             eef_type=self._eef_type,
             tcp_measured=tcp_measured,
+            tcp_orientation_measured=tcp_orientation_measured,
         )
         self._last_valid_state = state
         return state
@@ -328,6 +334,37 @@ class AirbotP7Driver(RobotDriver):
             blocking=False,
         )
         self._client.move_joint([float(x) for x in q_target[:NUM_JOINTS]], options, timeout_ms=500)
+
+    def send_servo_cartesian(
+        self,
+        position: List[float],
+        orientation: List[float],
+        torque_limit: List[float],
+    ) -> None:
+        # HARD SAFETY GATE: never send Cartesian pose command unless explicitly armed
+        if self._client is None or not self._control_acquired:
+            return
+        pos_tuple = (float(position[0]), float(position[1]), float(position[2]))
+        ori_tuple = (
+            float(orientation[0]),
+            float(orientation[1]),
+            float(orientation[2]),
+            float(orientation[3]),
+        )
+        eff_list = [float(x) for x in torque_limit[:NUM_JOINTS]]
+        if self._client_factory is not None:
+            self._client.move_end_pose(
+                {"position": list(pos_tuple), "orientation": list(ori_tuple)},
+                {"eff": eff_list, "blocking": False},
+            )
+            return
+        sdk = self._import_sdk()
+        pose_obj = sdk.CartesianPose(position=pos_tuple, orientation=ori_tuple)
+        options = sdk.CartesianMoveOptions(
+            eff=eff_list,
+            blocking=False,
+        )
+        self._client.move_end_pose(pose_obj, options, timeout_ms=500)
 
     def enter_gravity_compensation(self) -> None:
         if self._client is None or not self._control_acquired:

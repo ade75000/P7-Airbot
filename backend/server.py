@@ -27,6 +27,13 @@ from .drivers import AirbotP7Driver, SimDriver
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
 def build_initial_controller(
     backend: Optional[str] = None,
     host: Optional[str] = None,
@@ -79,7 +86,7 @@ def create_app(controller: RobotController | None = None) -> Starlette:
             await ctrl.stop()
 
     async def index(_: Request) -> FileResponse:
-        return FileResponse(FRONTEND_DIR / "index.html")
+        return FileResponse(FRONTEND_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
     async def get_state(_: Request) -> JSONResponse:
         return JSONResponse(ctrl.get_snapshot(), headers={"Cache-Control": "no-store"})
@@ -118,6 +125,15 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         try:
             ctrl.supervisor.heartbeat()
             ctrl.handle_ptp_command(body)
+            return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def post_cartesian(request: Request) -> JSONResponse:
+        body: Dict[str, Any] = await request.json()
+        try:
+            ctrl.supervisor.heartbeat()
+            ctrl.handle_cartesian_command(body)
             return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -241,6 +257,8 @@ def create_app(controller: RobotController | None = None) -> Starlette:
                         ctrl.set_target_joint_q(msg["q"])
                     elif action == "set_v" and "v" in msg:
                         ctrl.set_target_joint_v(msg["v"])
+                    elif action == "set_cartesian":
+                        ctrl.handle_cartesian_command(msg)
                     elif action == "set_gripper" and "gripper" in msg:
                         ctrl.set_gripper(msg["gripper"])
                     elif action == "estop":
@@ -261,6 +279,7 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         Route("/api/disarm", post_disarm, methods=["POST"]),
         Route("/api/gripper", post_gripper, methods=["POST"]),
         Route("/api/ptp", post_ptp, methods=["POST"]),
+        Route("/api/cartesian", post_cartesian, methods=["POST"]),
         Route("/api/command", post_command, methods=["POST"]),
         Route("/api/profile", post_profile, methods=["POST"]),
         Route("/api/limits", post_limits, methods=["POST"]),
@@ -271,7 +290,7 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         Route("/api/obstacle", post_obstacle, methods=["POST"]),
         Route("/api/connect", post_connect, methods=["POST"]),
         WebSocketRoute("/ws", ws_endpoint),
-        Mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static"),
+        Mount("/static", NoCacheStaticFiles(directory=str(FRONTEND_DIR)), name="static"),
     ]
 
     app = Starlette(

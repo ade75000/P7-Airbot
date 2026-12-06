@@ -6,7 +6,8 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Deque, Dict, List, Optional
+import math
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .drivers import (
     AirbotP7Driver,
@@ -14,7 +15,16 @@ from .drivers import (
     RobotState,
     SimDriver,
 )
-from .kinematics import JOINT_NAMES_FR, NUM_JOINTS, forward_kinematics
+from .kinematics import (
+    JOINT_NAMES_FR,
+    NUM_JOINTS,
+    forward_kinematics,
+    forward_kinematics_pose,
+    quat_normalize,
+    quat_to_rpy,
+    rpy_to_quat,
+    solve_cartesian_ik_step,
+)
 from .safety import SAFETY_PROFILES, SafetyLimits, SafetySupervisor
 
 
@@ -107,6 +117,12 @@ class RobotController:
         self.ptp_vel_scale: float = 0.10
         self.ptp_acc_scale: float = 0.15
         self.ptp_active: bool = False
+        cur_pos, cur_quat = self._current_tcp_pose()
+        self.target_tcp_pos: List[float] = list(cur_pos)
+        self.target_tcp_quat: List[float] = list(cur_quat)
+        self._cart_cmd_pos: List[float] = list(cur_pos)
+        self._cart_cmd_quat: List[float] = list(cur_quat)
+        self._sim_ik_q: List[float] = list(state.q)
 
         self.torque_ratios: List[float] = [0.0] * NUM_JOINTS
         self.velocity_ratios: List[float] = [0.0] * NUM_JOINTS
@@ -167,6 +183,7 @@ class RobotController:
         self.state = self.driver.read_state()
         self.target_q = list(self.state.q)
         self.target_v = [0.0] * NUM_JOINTS
+        self._sync_cartesian_target()
 
         self.driver.acquire_control()
         self.driver.apply_speed_limits(self.supervisor.limits.effective_max_vel())
@@ -185,10 +202,35 @@ class RobotController:
         self.control_mode = "position_mit"
         self.state = self.driver.read_state()
         self.target_q = list(self.state.q)
+        self._sync_cartesian_target()
         self.log_event(
             "info",
             "Contrôle relâché : retour en mode Lecture seule (IDLE · aucun mouvement).",
         )
+
+    def _current_tcp_pose(self) -> Tuple[List[float], List[float]]:
+        """Return current TCP (position [x,y,z] m, orientation [qx,qy,qz,qw])."""
+        _, fk_pos, fk_quat = forward_kinematics_pose(self.state.q)
+        pos = (
+            [float(x) for x in self.state.tcp_measured[:3]]
+            if self.state.tcp_measured is not None and len(self.state.tcp_measured) >= 3
+            else list(fk_pos)
+        )
+        quat = (
+            quat_normalize(self.state.tcp_orientation_measured[:4])
+            if self.state.tcp_orientation_measured is not None
+            and len(self.state.tcp_orientation_measured) >= 4
+            else list(fk_quat)
+        )
+        return pos, quat
+
+    def _sync_cartesian_target(self) -> None:
+        pos, quat = self._current_tcp_pose()
+        self.target_tcp_pos = list(pos)
+        self.target_tcp_quat = list(quat)
+        self._cart_cmd_pos = list(pos)
+        self._cart_cmd_quat = list(quat)
+        self._sim_ik_q = list(self.state.q)
 
     def step_once(self, dt: float = 0.02) -> Dict[str, Any]:
         """Execute a single safety-supervised control tick."""
@@ -220,6 +262,7 @@ class RobotController:
         if not self.control_armed or self.supervisor.estop_active or self.supervisor.collision_tripped:
             self.target_q = list(self.state.q)
             self.target_v = [0.0] * NUM_JOINTS
+            self._sync_cartesian_target()
             if self.driver.driver_type == "simulation":
                 # Keep simulator physics ticking passively for visual damping/cooling
                 self.driver.send_servo_joint(
@@ -276,6 +319,70 @@ class RobotController:
                     "joint_bounds": False,
                     "z_floor": False,
                 }
+        elif self.control_mode == "cartesian":
+            curr_pos, curr_quat = self._current_tcp_pose()
+            use_z_floor = self.driver.driver_type == "simulation"
+            # Bound internal Cartesian ramp setpoint near measured TCP to avoid wind-up on contact
+            lag = [self._cart_cmd_pos[i] - curr_pos[i] for i in range(3)]
+            lag_norm = math.sqrt(lag[0] * lag[0] + lag[1] * lag[1] + lag[2] * lag[2])
+            if lag_norm > 0.04:
+                s = 0.04 / lag_norm
+                self._cart_cmd_pos = [curr_pos[i] + lag[i] * s for i in range(3)]
+
+            cart_cmd = self.supervisor.compute_safe_cartesian_command(
+                self._cart_cmd_pos,
+                self._cart_cmd_quat,
+                self.target_tcp_pos,
+                self.target_tcp_quat,
+                dt,
+                enforce_z_floor=use_z_floor,
+            )
+            self._cart_cmd_pos = list(cart_cmd.position)
+            self._cart_cmd_quat = list(cart_cmd.orientation)
+
+            if self.driver.driver_type == "simulation":
+                self._sim_ik_q = solve_cartesian_ik_step(
+                    self._sim_ik_q,
+                    cart_cmd.position,
+                    cart_cmd.orientation,
+                    self.supervisor.limits.soft_lower(),
+                    self.supervisor.limits.soft_upper(),
+                    damping=0.04,
+                    max_dq=0.20,
+                    iterations=8,
+                )
+                jcmd = self.supervisor.compute_safe_position_command(
+                    self.state.q, self._sim_ik_q, dt, enforce_z_floor=True
+                )
+                self.driver.send_servo_joint(
+                    jcmd.q_cmd, jcmd.v_cmd, jcmd.kp, jcmd.kd, jcmd.torque_limit
+                )
+                self.target_q = list(jcmd.q_cmd)
+                self.active_clamps = {
+                    "velocity": cart_cmd.clamped_velocity or jcmd.clamped_velocity,
+                    "torque_window": jcmd.clamped_torque_window,
+                    "joint_bounds": cart_cmd.clamped_workspace or jcmd.clamped_joint_bounds,
+                    "z_floor": cart_cmd.blocked_z_floor or jcmd.blocked_z_floor,
+                }
+            else:
+                self.driver.send_servo_cartesian(
+                    cart_cmd.position,
+                    cart_cmd.orientation,
+                    cart_cmd.torque_limit,
+                )
+                self.target_q = list(self.state.q)
+                self.active_clamps = {
+                    "velocity": cart_cmd.clamped_velocity,
+                    "torque_window": False,
+                    "joint_bounds": cart_cmd.clamped_workspace,
+                    "z_floor": cart_cmd.blocked_z_floor,
+                }
+            if self.active_clamps["z_floor"] and (self._tick_count - self._last_z_warn_tick) > 40:
+                self._last_z_warn_tick = self._tick_count
+                self.log_event(
+                    "warn",
+                    f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — descente outil bloquée.",
+                )
         elif self.control_mode == "velocity":
             use_fk_z_floor = self.driver.driver_type == "simulation"
             cmd = self.supervisor.compute_safe_velocity_command(
@@ -510,6 +617,52 @@ class RobotController:
             f"accélération {int(self.ptp_acc_scale * 100)} %, couple plafonné).",
         )
 
+    def handle_cartesian_command(self, payload: Dict[str, Any]) -> None:
+        """Set or jog the Cartesian tool target (XYZ in meters + RPY in rad/deg or quaternion XYZW)."""
+        if payload.get("action") == "sync_current":
+            self._sync_cartesian_target()
+            self.log_event("info", "Cible cartésienne synchronisée sur la pose actuelle de l'outil.")
+            return
+
+        self._ensure_armed()
+        if self.control_mode != "cartesian":
+            self.set_mode("cartesian")
+
+        pos = list(self.target_tcp_pos)
+        rpy = quat_to_rpy(self.target_tcp_quat)
+
+        if "position" in payload and len(payload["position"]) == 3:
+            pos = [float(payload["position"][i]) for i in range(3)]
+        if "position_mm" in payload and len(payload["position_mm"]) == 3:
+            pos = [float(payload["position_mm"][i]) / 1000.0 for i in range(3)]
+
+        if "orientation" in payload and len(payload["orientation"]) == 4:
+            quat = quat_normalize([float(x) for x in payload["orientation"]])
+            rpy = quat_to_rpy(quat)
+        elif "rpy_deg" in payload and len(payload["rpy_deg"]) == 3:
+            rpy = [math.radians(float(payload["rpy_deg"][i])) for i in range(3)]
+        elif "rpy" in payload and len(payload["rpy"]) == 3:
+            rpy = [float(payload["rpy"][i]) for i in range(3)]
+
+        delta = payload.get("delta")
+        if isinstance(delta, dict):
+            pos[0] += float(delta.get("x", 0.0)) + float(delta.get("x_mm", 0.0)) / 1000.0
+            pos[1] += float(delta.get("y", 0.0)) + float(delta.get("y_mm", 0.0)) / 1000.0
+            pos[2] += float(delta.get("z", 0.0)) + float(delta.get("z_mm", 0.0)) / 1000.0
+            rpy[0] += float(delta.get("roll", 0.0)) + math.radians(float(delta.get("roll_deg", 0.0)))
+            rpy[1] += float(delta.get("pitch", 0.0)) + math.radians(float(delta.get("pitch_deg", 0.0)))
+            rpy[2] += float(delta.get("yaw", 0.0)) + math.radians(float(delta.get("yaw_deg", 0.0)))
+
+        # Clamp workspace bounds safely
+        pos[0] = min(max(pos[0], -0.85), 0.85)
+        pos[1] = min(max(pos[1], -0.85), 0.85)
+        pos[2] = min(max(pos[2], -0.35), 1.05)
+        # Keep pitch strictly inside (-89°, +89°) to avoid gimbal-lock flips in RPY UI
+        rpy[1] = min(max(rpy[1], -math.radians(89.0)), math.radians(89.0))
+
+        self.target_tcp_pos = pos
+        self.target_tcp_quat = rpy_to_quat(rpy)
+
     def set_profile(self, profile_id: str) -> None:
         profile = self.supervisor.apply_profile(profile_id)
         # Keep gripper & PTP scaling aligned with the chosen safety profile
@@ -555,7 +708,7 @@ class RobotController:
         )
 
     def set_mode(self, mode: str) -> None:
-        if mode not in ("position_mit", "ptp", "velocity", "gravity_comp"):
+        if mode not in ("position_mit", "cartesian", "ptp", "velocity", "gravity_comp"):
             raise ValueError(f"Mode inconnu: {mode}")
         self._ensure_armed()
         if mode == self.control_mode:
@@ -582,6 +735,14 @@ class RobotController:
             self.log_event(
                 "info",
                 "Mode PTP (Point-à-Point planifié) activé : préparez la cible puis cliquez sur « Exécuter PTP ».",
+            )
+        elif mode == "cartesian":
+            self.target_q = list(self.state.q)
+            self.target_v = [0.0] * NUM_JOINTS
+            self._sync_cartesian_target()
+            self.log_event(
+                "info",
+                "Mode Asservissement outil (XYZ + Rotations) activé : vitesse linéaire/angulaire et couple plafonnés.",
             )
         else:
             self.target_q = list(self.state.q)
@@ -708,14 +869,32 @@ class RobotController:
         return self.connection_info
 
     def get_snapshot(self) -> Dict[str, Any]:
-        points, fk_tcp = forward_kinematics(self.state.q)
-        preview_q = self.ptp_target_q if self.control_mode == "ptp" else self.target_q
-        _, target_tcp = forward_kinematics(preview_q)
-        tcp = self.state.tcp_measured if self.state.tcp_measured is not None else fk_tcp
+        points, fk_tcp, _ = forward_kinematics_pose(self.state.q)
+        curr_pos, curr_quat = self._current_tcp_pose()
+        curr_rpy_deg = [round(math.degrees(a), 1) for a in quat_to_rpy(curr_quat)]
+        target_rpy_deg = [round(math.degrees(a), 1) for a in quat_to_rpy(self.target_tcp_quat)]
+        if self.control_mode == "cartesian":
+            target_tcp = [round(x, 4) for x in self.target_tcp_pos]
+        else:
+            preview_q = self.ptp_target_q if self.control_mode == "ptp" else self.target_q
+            _, target_tcp = forward_kinematics(preview_q)
+        tcp = curr_pos if self.state.tcp_measured is not None else fk_tcp
         return {
             "connection": self.connection_info,
             "mode": self.control_mode,
             "control_armed": self.control_armed,
+            "cartesian": {
+                "position": [round(x, 4) for x in curr_pos],
+                "orientation": [round(x, 5) for x in curr_quat],
+                "rpy_deg": curr_rpy_deg,
+                "target_position": [round(x, 4) for x in self.target_tcp_pos],
+                "target_orientation": [round(x, 5) for x in self.target_tcp_quat],
+                "target_rpy_deg": target_rpy_deg,
+                "max_linear_vel_m_s": self.supervisor.limits.effective_max_linear_vel(),
+                "max_angular_vel_deg_s": round(
+                    math.degrees(self.supervisor.limits.effective_max_angular_vel()), 1
+                ),
+            },
             "ptp": {
                 "target_q": [round(x, 4) for x in self.ptp_target_q],
                 "velocity_scaling": round(self.ptp_vel_scale, 3),

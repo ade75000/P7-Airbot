@@ -43,6 +43,13 @@
   const telemetryGrid = document.getElementById("telemetry-grid");
   const poseGrid = document.getElementById("pose-grid");
   const posControls = document.getElementById("position-controls");
+  const cartControls = document.getElementById("cartesian-controls");
+  const cartSpeedReadout = document.getElementById("cart-speed-readout");
+  const cartPosStep = document.getElementById("cart-pos-step");
+  const cartRotStep = document.getElementById("cart-rot-step");
+  const btnCartSync = document.getElementById("btn-cart-sync");
+  const btnCartApply = document.getElementById("btn-cart-apply");
+  const cartError = document.getElementById("cart-error");
   const ptpControls = document.getElementById("ptp-controls");
   const ptpJointSliders = document.getElementById("ptp-joint-sliders");
   const sliderPtpVel = document.getElementById("slider-ptp-vel");
@@ -343,6 +350,7 @@
       b.classList.toggle("active", b.dataset.mode === snap.mode);
     });
     posControls.classList.toggle("hidden", snap.mode !== "position_mit");
+    cartControls.classList.toggle("hidden", snap.mode !== "cartesian");
     ptpControls.classList.toggle("hidden", snap.mode !== "ptp");
     velControls.classList.toggle("hidden", snap.mode !== "velocity");
     gravNotice.classList.toggle("hidden", snap.mode !== "gravity_comp");
@@ -351,6 +359,11 @@
       ctrlPanelSub.textContent = armed
         ? "Déplacez les curseurs : la vitesse et le couple restent plafonnés."
         : "Lecture seule : activez le pilotage pour déplacer le bras.";
+    } else if (snap.mode === "cartesian") {
+      ctrlPanelTitle.textContent = "Asservissement de l'outil (XYZ + Rotations)";
+      ctrlPanelSub.textContent = armed
+        ? "Déplacez l'outil en X, Y, Z et Roulis/Tangage/Lacet : vitesse et couple restent plafonnés."
+        : "Lecture seule : activez le pilotage pour commander la pose de l'outil.";
     } else if (snap.mode === "ptp") {
       ctrlPanelTitle.textContent = "Pilotage PTP (Point-à-Point planifié)";
       ctrlPanelSub.textContent =
@@ -361,6 +374,40 @@
     } else {
       ctrlPanelTitle.textContent = "Compensation de gravité (Guidage manuel)";
       ctrlPanelSub.textContent = "Le bras P7 se déplace librement à la main sans à-coup.";
+    }
+
+    if (snap.cartesian) {
+      const cp = snap.cartesian.position || [0, 0, 0];
+      const cr = snap.cartesian.rpy_deg || [0, 0, 0];
+      const tp = snap.cartesian.target_position || cp;
+      const tr = snap.cartesian.target_rpy_deg || cr;
+      const curMap = {
+        x: `${(cp[0] * 1000).toFixed(1)} mm`,
+        y: `${(cp[1] * 1000).toFixed(1)} mm`,
+        z: `${(cp[2] * 1000).toFixed(1)} mm`,
+        roll: `${cr[0].toFixed(1)}°`,
+        pitch: `${cr[1].toFixed(1)}°`,
+        yaw: `${cr[2].toFixed(1)}°`,
+      };
+      const tgtMap = {
+        x: (tp[0] * 1000).toFixed(1),
+        y: (tp[1] * 1000).toFixed(1),
+        z: (tp[2] * 1000).toFixed(1),
+        roll: tr[0].toFixed(1),
+        pitch: tr[1].toFixed(1),
+        yaw: tr[2].toFixed(1),
+      };
+      for (const k of Object.keys(curMap)) {
+        const curEl = document.getElementById(`cart-cur-${k}`);
+        if (curEl) curEl.textContent = curMap[k];
+        const inp = document.getElementById(`cart-tgt-${k}`);
+        if (inp && document.activeElement !== inp) inp.value = tgtMap[k];
+      }
+      if (cartSpeedReadout) {
+        const linCm = ((snap.cartesian.max_linear_vel_m_s || 0.06) * 100).toFixed(1);
+        const angDeg = (snap.cartesian.max_angular_vel_deg_s || 12.6).toFixed(1);
+        cartSpeedReadout.textContent = `Vitesse outil ≤ ${linCm} cm/s · Rotation ≤ ${angDeg} °/s`;
+      }
     }
 
     if (snap.ptp) {
@@ -391,7 +438,10 @@
     clampZ.classList.toggle("active", !!c.z_floor);
 
     const [tx, ty, tz] = snap.state.tcp;
-    tcpReadout.textContent = `X: ${(tx * 100).toFixed(1)} · Y: ${(ty * 100).toFixed(1)} · Z: ${(tz * 100).toFixed(1)} cm`;
+    const rpy = (snap.cartesian && snap.cartesian.rpy_deg) || [0, 0, 0];
+    tcpReadout.textContent =
+      `X: ${(tx * 100).toFixed(1)} · Y: ${(ty * 100).toFixed(1)} · Z: ${(tz * 100).toFixed(1)} cm` +
+      ` · Rx/Ry/Rz: ${rpy[0].toFixed(0)}° / ${rpy[1].toFixed(0)}° / ${rpy[2].toFixed(0)}°`;
 
     const lim = snap.safety.limits;
     for (let i = 0; i < numJoints; i++) {
@@ -880,6 +930,54 @@
     } else {
       closeModal();
     }
+  });
+
+  btnCartSync.addEventListener("click", async () => {
+    cartError.classList.add("hidden");
+    const { ok, data } = await apiPost("/api/cartesian", { action: "sync_current" });
+    if (!ok) {
+      cartError.textContent = data.error || "Synchronisation impossible.";
+      cartError.classList.remove("hidden");
+    }
+  });
+
+  btnCartApply.addEventListener("click", async () => {
+    cartError.classList.add("hidden");
+    const posMm = [
+      Number(document.getElementById("cart-tgt-x").value) || 0,
+      Number(document.getElementById("cart-tgt-y").value) || 0,
+      Number(document.getElementById("cart-tgt-z").value) || 0,
+    ];
+    const rpyDeg = [
+      Number(document.getElementById("cart-tgt-roll").value) || 0,
+      Number(document.getElementById("cart-tgt-pitch").value) || 0,
+      Number(document.getElementById("cart-tgt-yaw").value) || 0,
+    ];
+    const { ok, data } = await apiPost("/api/cartesian", {
+      position_mm: posMm,
+      rpy_deg: rpyDeg,
+    });
+    if (!ok) {
+      cartError.textContent = data.error || "Commande cartésienne refusée.";
+      cartError.classList.remove("hidden");
+    }
+  });
+
+  document.querySelectorAll(".cart-jog").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      cartError.classList.add("hidden");
+      const axis = btn.dataset.axis;
+      const sign = Number(btn.dataset.sign) || 1;
+      const isPos = axis === "x" || axis === "y" || axis === "z";
+      const step = isPos ? Number(cartPosStep.value) || 10 : Number(cartRotStep.value) || 5;
+      const delta = {};
+      delta[isPos ? `${axis}_mm` : `${axis}_deg`] = sign * step;
+      const { ok, data } = await apiPost("/api/cartesian", { delta });
+      if (!ok) {
+        cartError.textContent = data.error || "Commande cartésienne refusée.";
+        cartError.classList.remove("hidden");
+      }
+    });
   });
 
   fetch("/api/state")
