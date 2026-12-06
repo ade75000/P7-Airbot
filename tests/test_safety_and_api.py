@@ -355,18 +355,29 @@ def test_http_and_websocket_api_7dof():
         code, res = _http_json(f"{base}/api/arm", "POST", {})
         assert code == 400 and res["ok"] is False
 
-        # Arm with explicit confirmation -> pose command succeeds
+        # POST /api/arm with confirm=True but missing/stale arm_token MUST be rejected
         code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True})
+        assert code == 400 and res["ok"] is False
+        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True, "arm_token": "stale-token"})
+        assert code == 400 and res["ok"] is False
+
+        # Arm with explicit confirmation + fresh arm_token -> pose command succeeds
+        token1 = snap["arm_token"]
+        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True, "arm_token": token1})
         assert code == 200 and res["snapshot"]["control_armed"] is True
 
-        # Disarm -> pose command rejected again
+        # Disarm -> pose command rejected again AND arm_token rotates
         code, res = _http_json(f"{base}/api/disarm", "POST", {})
         assert code == 200 and res["snapshot"]["control_armed"] is False
+        token2 = res["snapshot"]["arm_token"]
+        assert token2 != token1
+        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True, "arm_token": token1})
+        assert code == 400 and res["ok"] is False
         code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})
         assert code == 400 and res["ok"] is False
 
-        # Re-arm with confirmation -> pose command succeeds
-        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True})
+        # Re-arm with rotated arm_token -> pose command succeeds
+        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True, "arm_token": token2})
         assert code == 200 and res["snapshot"]["control_armed"] is True
 
         code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})

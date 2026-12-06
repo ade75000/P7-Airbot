@@ -738,12 +738,14 @@
   btnObstacle.addEventListener("click", () => apiPost("/api/obstacle", { joint_index: 1 }));
   btnDisarm.addEventListener("click", () => apiPost("/api/disarm"));
 
-  async function requestArm() {
+  async function requestArm(evt) {
+    if (!evt || evt.isTrusted !== true) return;
     const okConfirm = window.confirm(
       "Confirmez-vous que la zone autour de l'AIRBOT P7 est dégagée et que l'arrêt d'urgence physique est à portée de main ?"
     );
     if (!okConfirm) return;
-    const res = await apiPost("/api/arm", { confirm: true });
+    const armToken = latest && latest.arm_token ? latest.arm_token : "";
+    const res = await apiPost("/api/arm", { confirm: true, arm_token: armToken });
     if (!res.ok) {
       alert(res.data.error || "Impossible d'activer le pilotage.");
     }

@@ -6,10 +6,15 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
+import logging
 import math
 import os
 from pathlib import Path
+import secrets
+import traceback
 from typing import Any, Deque, Dict, List, Optional, Tuple
+
+LOGGER = logging.getLogger("airbot_p7_ui")
 
 from .drivers import (
     AirbotP7Driver,
@@ -95,6 +100,7 @@ class RobotController:
 
         # CRITICAL SAFETY RULE: ALL backends (including Simulation) ALWAYS start locked (control_armed=False)
         self.control_armed: bool = False
+        self.arm_token: str = secrets.token_hex(16)
 
         self.control_mode: str = "position_mit"  # position_mit | velocity | gravity_comp
         default_ep = (
@@ -175,8 +181,15 @@ class RobotController:
             self._task = None
         self.driver.disconnect()
 
-    def arm_control(self) -> None:
+    def arm_control(self, *, source: str = "direct") -> None:
         """Explicitly acquire P7 control lease and enable torque/velocity-limited motion."""
+        stack = "".join(traceback.format_stack(limit=10))
+        msg = (
+            f"[P7-UI] arm_control() appelé | source={source} | "
+            f"driver={self.driver.driver_type} | already_armed={self.control_armed}\n{stack}"
+        )
+        LOGGER.warning(msg)
+        print(msg, flush=True)
         if not self.supervisor.is_safe_to_move:
             raise RuntimeError("Réarmez d'abord la sécurité avant d'activer le pilotage.")
         if self.control_armed:
@@ -201,6 +214,7 @@ class RobotController:
         self.target_v = [0.0] * NUM_JOINTS
         self.driver.release_control()
         self.control_armed = False
+        self.arm_token = secrets.token_hex(16)
         self.control_mode = "position_mit"
         self.state = self.driver.read_state()
         self.target_q = list(self.state.q)
@@ -885,6 +899,7 @@ class RobotController:
             "connection": self.connection_info,
             "mode": self.control_mode,
             "control_armed": self.control_armed,
+            "arm_token": self.arm_token,
             "cartesian": {
                 "position": [round(x, 4) for x in curr_pos],
                 "orientation": [round(x, 5) for x in curr_quat],
