@@ -97,7 +97,7 @@ class AirbotP7Driver(RobotDriver):
         while time.monotonic() < deadline:
             try:
                 svc = client.get_service_state()
-                if svc is not None and getattr(svc, "valid", False) and getattr(svc, "service_state", False):
+                if svc is not None and getattr(svc, "valid", False):
                     break
             except Exception:
                 pass

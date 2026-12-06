@@ -76,17 +76,13 @@ class RobotController:
         driver: Optional[RobotDriver] = None,
         *,
         endpoint_label: Optional[str] = None,
-        auto_arm_sim: bool = False,
     ) -> None:
         self.driver: RobotDriver = driver or SimDriver()
         self.driver.connect()
         self.supervisor = SafetySupervisor(SafetyLimits())
 
-        # CRITICAL SAFETY RULE: ALL backends ALWAYS start locked (read-only, control_armed=False)
+        # CRITICAL SAFETY RULE: ALL backends (including Simulation) ALWAYS start locked (control_armed=False)
         self.control_armed: bool = False
-        if self.driver.driver_type == "simulation" and auto_arm_sim:
-            self.driver.acquire_control()
-            self.control_armed = True
 
         self.control_mode: str = "position_mit"  # position_mit | velocity | gravity_comp
         default_ep = (
