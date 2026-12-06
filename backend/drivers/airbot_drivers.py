@@ -653,8 +653,9 @@ class AirbotP7Driver(RobotDriver):
         # Step 3: Read authoritative fresh state from P7
         st = self.read_state()
         is_idle = st.fsm_state.upper() == "IDLE"
+        eef_mode_str = str(st.eef_mode).lower()
         eef_idle_ok = (not self._eef_detected) or (
-            eef_switched and str(st.eef_mode).lower() in ("idle", "unknown", "")
+            eef_mode_str == "idle" or (eef_switched and eef_mode_str in ("unknown", ""))
         )
         eef_fault_ok = (not self._eef_detected) or (st.gripper_error == 0)
         overall_ok = is_idle and eef_idle_ok and eef_fault_ok
