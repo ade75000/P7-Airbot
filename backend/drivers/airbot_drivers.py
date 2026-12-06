@@ -11,8 +11,12 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import logging
 import time
+import traceback
 from typing import Any, List, Optional
+
+LOGGER = logging.getLogger("airbot_p7_ui")
 
 from ..kinematics import (
     NUM_JOINTS,
@@ -165,6 +169,10 @@ class AirbotP7Driver(RobotDriver):
     def acquire_control(self) -> bool:
         if self._client is None:
             raise RuntimeError("Client AIRBOT P7 non connecté.")
+        LOGGER.warning(
+            "[P7-UI] AirbotP7Driver.acquire_control() appelé\n%s",
+            "".join(traceback.format_stack(limit=10)),
+        )
         ok = bool(self._client.acquire_control(lease_ms=15_000, renew_period_s=5.0))
         if not ok:
             raise RuntimeError(

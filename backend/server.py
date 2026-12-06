@@ -10,9 +10,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import logging
 import os
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
+
+LOGGER = logging.getLogger("airbot_p7_ui")
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -133,20 +136,34 @@ def create_app(controller: RobotController | None = None) -> Starlette:
             body: Dict[str, Any] = await request.json()
         except Exception:
             body = {}
+        client_host = request.client.host if request.client else "unknown"
+        user_agent = request.headers.get("user-agent", "")
+        origin = request.headers.get("origin", "")
+        referer = request.headers.get("referer", "")
+        source_info = (
+            f"ip={client_host} ua={user_agent!r} origin={origin!r} "
+            f"referer={referer!r} keys={sorted(body.keys())}"
+        )
+        LOGGER.warning("[P7-UI] POST /api/arm reçu | %s", source_info)
+        print(f"[P7-UI] POST /api/arm reçu | {source_info}", flush=True)
+
         if body.get("confirm") is not True:
             msg = "Confirmation explicite requise (`{\"confirm\": true}`) pour activer le pilotage."
+            LOGGER.warning("[P7-UI] POST /api/arm REFUSÉ (confirm manquant) | %s", source_info)
+            ctrl.log_event("warn", msg)
+            return JSONResponse({"ok": False, "error": msg}, status_code=400)
+        if body.get("arm_token") != ctrl.arm_token:
+            msg = (
+                "Jeton d'armement invalide ou expiré (rechargez la page avant d'activer le pilotage)."
+            )
+            LOGGER.warning("[P7-UI] POST /api/arm REFUSÉ (arm_token invalide) | %s", source_info)
             ctrl.log_event("warn", msg)
             return JSONResponse({"ok": False, "error": msg}, status_code=400)
         try:
-            client_host = request.client.host if request.client else "unknown"
-            print(
-                f"[P7-UI] POST /api/arm (confirm=True) depuis {client_host} "
-                f"(driver={ctrl.driver.driver_type})",
-                flush=True,
-            )
-            ctrl.arm_control()
+            ctrl.arm_control(source=source_info)
             return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
         except Exception as exc:
+            LOGGER.warning("[P7-UI] POST /api/arm ÉCHEC : %r | %s", exc, source_info)
             ctrl.log_event("warn", f"Activation pilotage refusée : {exc}")
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
