@@ -1,0 +1,31 @@
+# Environnements virtuels Python
+.venv/
+venv/
+env/
+airbot-env/
+Lib/
+Scripts/
+Include/
+pyvenv.cfg
+
+# Cache et artefacts Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Logs et archives locales
+logs/
+*.log
+*.log.*
+*.zip
+
+# Fichiers OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
