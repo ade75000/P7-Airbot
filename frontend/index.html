@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AIRBOT P7 · Safe Control Interface (7-DOF)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <!-- Sticky Safety Header -->
@@ -393,6 +393,15 @@
             <span class="limit-hint">Prevents the tool from dropping below this height in Simulation to protect the table.</span>
           </div>
 
+          <div class="limit-item">
+            <div class="limit-top">
+              <label for="slider-contact-sens">Contact Detection Sensitivity</label>
+              <strong id="val-contact-sens">130 %</strong>
+            </div>
+            <input type="range" id="slider-contact-sens" min="50" max="200" step="10" value="130" />
+            <span class="limit-hint">Higher = stops on lighter touch (detects sudden torque deviation above gravity baseline).</span>
+          </div>
+
           <label class="toggle-row">
             <input type="checkbox" id="chk-collision" checked />
             <span>Immediate automatic stop on over-torque / contact detection</span>
@@ -462,6 +471,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

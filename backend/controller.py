@@ -199,6 +199,7 @@ class RobotController:
         self.target_q = list(self.state.q)
         self.target_v = [0.0] * NUM_JOINTS
         self._sync_cartesian_target()
+        self.supervisor.sync_torque_baseline(self.state.torque)
 
         self.driver.acquire_control()
         self.driver.apply_speed_limits(self.supervisor.limits.effective_max_vel())
@@ -712,6 +713,8 @@ class RobotController:
             lim.z_min_m = min(max(float(payload["z_min_m"]), 0.0), 0.35)
         if "collision_stop_enabled" in payload:
             lim.collision_stop_enabled = bool(payload["collision_stop_enabled"])
+        if "contact_sensitivity" in payload:
+            lim.contact_sensitivity = min(max(float(payload["contact_sensitivity"]), 0.5), 2.0)
         if "max_vel" in payload and len(payload["max_vel"]) == NUM_JOINTS:
             lim.max_vel = [min(max(float(v), 0.05), 2.5) for v in payload["max_vel"]]
         if "max_torque" in payload and len(payload["max_torque"]) == NUM_JOINTS:
@@ -720,7 +723,8 @@ class RobotController:
             self.driver.apply_speed_limits(lim.effective_max_vel())
         self.log_event(
             "info",
-            f"Limits updated: velocity {int(lim.speed_scale * 100)}%, torque {int(lim.torque_scale * 100)}%, stiffness {int(lim.stiffness_scale * 100)}%.",
+            f"Limits updated: velocity {int(lim.speed_scale * 100)}%, torque {int(lim.torque_scale * 100)}%, "
+            f"stiffness {int(lim.stiffness_scale * 100)}%, contact sensitivity {int(lim.contact_sensitivity * 100)}%.",
         )
 
     def set_mode(self, mode: str) -> None:
@@ -782,6 +786,7 @@ class RobotController:
         self.driver.reset_error()
         self.supervisor.reset_faults()
         self.state = self.driver.read_state()
+        self.supervisor.sync_torque_baseline(self.state.torque)
         self.target_q = list(self.state.q)
         self.target_v = [0.0] * NUM_JOINTS
         # Always stay safely locked (read-only) after reset until user explicitly arms

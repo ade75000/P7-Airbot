@@ -778,3 +778,47 @@ def test_p7_startup_tolerates_initial_joint_state_error_and_fallback_stays_disar
     assert sim_snap["connection"]["driver"] == "simulation"
     assert sim_snap["control_armed"] is False
     assert sim_snap["service"]["fsm_state"] == "IDLE"
+
+
+def test_sensitive_contact_detection_baseline_and_sensitivity_slider():
+    """Dynamic contact detection must stop on light touch above gravity baseline without false-tripping at rest."""
+    fake = FakeP7Client()
+    fake.spike_torque = [0.0, 9.59, 0.0, -4.2, 0.0, 0.0, 0.0]
+    drv = AirbotP7Driver(backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: fake)
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (test)")
+
+    # Read-only mode: even a sudden spike never trips
+    fake.spike_torque = [0.0, 14.0, 0.0, -4.2, 0.0, 0.0, 0.0]
+    snap = ctrl.step_once(0.02)
+    assert snap["safety"]["collision_tripped"] is False
+    assert "set_arm_emergency_stop:True" not in fake.calls
+
+    # Return to static gravity and arm control
+    fake.spike_torque = [0.0, 9.59, 0.0, -4.2, 0.0, 0.0, 0.0]
+    ctrl.step_once(0.02)
+    ctrl.arm_control()
+    for _ in range(10):
+        snap = ctrl.step_once(0.02)
+        assert snap["safety"]["collision_tripped"] is False
+
+    # Light human push (+2.5 N·m on J2 -> 12.09 N·m, well below 18 N·m absolute ceiling) MUST trip within 2 ticks
+    fake.spike_torque = [0.0, 12.09, 0.0, -4.2, 0.0, 0.0, 0.0]
+    ctrl.step_once(0.02)
+    snap = ctrl.step_once(0.02)
+    assert snap["safety"]["collision_tripped"] is True
+    assert snap["control_armed"] is False
+    assert snap["safety"]["trip_joint"] == 1
+    assert "set_arm_emergency_stop:True" in fake.calls
+
+    # Reset, increase sensitivity to 200%, and verify an even lighter touch (+1.6 N·m on J2) trips
+    ctrl.reset_faults()
+    ctrl.update_limits({"contact_sensitivity": 2.0})
+    fake.spike_torque = [0.0, 9.59, 0.0, -4.2, 0.0, 0.0, 0.0]
+    ctrl.step_once(0.02)
+    ctrl.arm_control()
+    fake.spike_torque = [0.0, 11.19, 0.0, -4.2, 0.0, 0.0, 0.0]
+    ctrl.step_once(0.02)
+    snap = ctrl.step_once(0.02)
+    assert snap["safety"]["collision_tripped"] is True
+    assert snap["safety"]["trip_joint"] == 1
+

@@ -87,6 +87,8 @@
   const valStiff = document.getElementById("val-stiffness");
   const sliderZmin = document.getElementById("slider-zmin");
   const valZmin = document.getElementById("val-zmin");
+  const sliderContactSens = document.getElementById("slider-contact-sens");
+  const valContactSens = document.getElementById("val-contact-sens");
   const chkCollision = document.getElementById("chk-collision");
 
   const connModal = document.getElementById("conn-modal");
@@ -527,6 +529,11 @@
       sliderZmin.value = zm;
       valZmin.textContent = `${zm} cm`;
     }
+    if (!draggingSlider.has("contact_sens") && sliderContactSens) {
+      const cs = Math.round((lim.contact_sensitivity || 1.3) * 100);
+      sliderContactSens.value = cs;
+      valContactSens.textContent = `${cs} %`;
+    }
     chkCollision.checked = !!lim.collision_stop_enabled;
 
     eventLog.innerHTML = snap.events
@@ -886,6 +893,11 @@
   bindLimitSlider(sliderTorque, "torque", valTorque, " %", (v) => ({ torque_scale: v / 100 }));
   bindLimitSlider(sliderStiff, "stiff", valStiff, " %", (v) => ({ stiffness_scale: v / 100 }));
   bindLimitSlider(sliderZmin, "zmin", valZmin, " cm", (v) => ({ z_min_m: v / 100 }));
+  if (sliderContactSens) {
+    bindLimitSlider(sliderContactSens, "contact_sens", valContactSens, " %", (v) => ({
+      contact_sensitivity: v / 100,
+    }));
+  }
 
   chkCollision.addEventListener("change", () => {
     apiPost("/api/limits", { collision_stop_enabled: chkCollision.checked });

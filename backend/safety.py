@@ -37,6 +37,7 @@ class SafetyProfile:
     vel_scaling_ptp: float        # velocity_scaling_factor for PTP planning
     z_min_m: float                # Virtual table floor (meters)
     collision_margin: float       # Trip at collision_margin * max_torque
+    contact_delta_torque: List[float] = field(default_factory=lambda: [2.2, 2.8, 2.0, 1.8, 1.0, 1.0, 0.8])
     max_linear_vel_m_s: float = 0.06     # Max Cartesian tool linear speed (m/s)
     max_angular_vel_rad_s: float = 0.22  # Max Cartesian tool angular speed (rad/s)
 
@@ -45,7 +46,7 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
     "debutant": SafetyProfile(
         id="debutant",
         name="Beginner · Ultra-Soft",
-        description="Very low speed (≤ 20°/s) and low torque ceiling: the arm stops on light contact.",
+        description="Very low speed (≤ 20°/s) and ultra-sensitive contact detection: stops on light touch.",
         max_vel=[0.30, 0.30, 0.30, 0.35, 0.40, 0.40, 0.45],
         max_acc=[0.50, 0.50, 0.50, 0.60, 0.80, 0.80, 0.90],
         max_torque=[14.0, 18.0, 12.0, 10.0, 4.0, 4.0, 3.0],
@@ -53,7 +54,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         mit_kd=[1.8, 2.0, 1.6, 1.8, 0.35, 0.35, 0.25],
         vel_scaling_ptp=0.08,
         z_min_m=0.08,
-        collision_margin=0.95,
+        collision_margin=0.85,
+        contact_delta_torque=[2.2, 2.8, 2.0, 1.8, 1.0, 1.0, 0.8],
         max_linear_vel_m_s=0.06,
         max_angular_vel_rad_s=0.22,
     ),
@@ -68,7 +70,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         mit_kd=[1.6, 1.8, 1.5, 1.6, 0.30, 0.30, 0.22],
         vel_scaling_ptp=0.15,
         z_min_m=0.06,
-        collision_margin=0.95,
+        collision_margin=0.88,
+        contact_delta_torque=[3.5, 4.5, 3.0, 2.8, 1.5, 1.5, 1.2],
         max_linear_vel_m_s=0.14,
         max_angular_vel_rad_s=0.45,
     ),
@@ -83,7 +86,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         mit_kd=[1.4, 1.5, 1.4, 1.4, 0.25, 0.25, 0.20],
         vel_scaling_ptp=0.25,
         z_min_m=0.04,
-        collision_margin=0.98,
+        collision_margin=0.92,
+        contact_delta_torque=[5.5, 6.5, 4.5, 4.0, 2.2, 2.2, 1.8],
         max_linear_vel_m_s=0.25,
         max_angular_vel_rad_s=0.75,
     ),
@@ -106,7 +110,11 @@ class SafetyLimits:
     z_min_m: float = 0.08
     soft_margin_rad: float = 0.04
     collision_stop_enabled: bool = True
-    collision_margin: float = 0.95
+    collision_margin: float = 0.85
+    contact_sensitivity: float = 1.3  # 0.5 .. 2.0 (higher = more sensitive to sudden torque spikes)
+    contact_delta_torque: List[float] = field(
+        default_factory=lambda: list(SAFETY_PROFILES["debutant"].contact_delta_torque)
+    )
     watchdog_timeout_s: float = 2.0
     max_linear_vel_m_s: float = 0.06
     max_angular_vel_rad_s: float = 0.22
@@ -124,6 +132,14 @@ class SafetyLimits:
         return [
             round(min(t * self.torque_scale, JOINT_RATED_TORQUE[i] * 0.65), 4)
             for i, t in enumerate(self.max_torque)
+        ]
+
+    def effective_contact_delta_torque(self) -> List[float]:
+        """Torque deviation threshold (N·m) above resting/smooth baseline that trips contact stop."""
+        sens = max(0.5, min(2.0, float(self.contact_sensitivity)))
+        return [
+            round(max(0.35, (d * self.torque_scale) / sens), 3)
+            for d in self.contact_delta_torque
         ]
 
     def effective_kp(self) -> List[float]:
@@ -156,6 +172,8 @@ class SafetyLimits:
             "soft_upper": [round(x, 3) for x in self.soft_upper()],
             "collision_stop_enabled": self.collision_stop_enabled,
             "collision_margin": self.collision_margin,
+            "contact_sensitivity": self.contact_sensitivity,
+            "effective_contact_delta_torque": self.effective_contact_delta_torque(),
             "watchdog_timeout_s": self.watchdog_timeout_s,
         }
 
@@ -196,10 +214,18 @@ class SafetySupervisor:
         self.watchdog_tripped: bool = False
         self._last_heartbeat: float = time.monotonic()
         self._prev_v_cmd: List[float] = [0.0] * NUM_JOINTS
+        self._torque_baseline: Optional[List[float]] = None
+        self._delta_exceed_streak: List[int] = [0] * NUM_JOINTS
+
+    def sync_torque_baseline(self, measured_torque: List[float]) -> None:
+        """Align the dynamic contact-detection baseline with the arm's current gravity/resting torque."""
+        if len(measured_torque) >= NUM_JOINTS:
+            self._torque_baseline = [float(measured_torque[i]) for i in range(NUM_JOINTS)]
+        self._delta_exceed_streak = [0] * NUM_JOINTS
 
     def apply_profile(self, profile_id: str) -> SafetyProfile:
         if profile_id not in SAFETY_PROFILES:
-            raise ValueError(f"Profil inconnu: {profile_id}")
+            raise ValueError(f"Unknown profile: {profile_id}")
         p = SAFETY_PROFILES[profile_id]
         self.limits.profile_id = p.id
         self.limits.max_vel = list(p.max_vel)
@@ -209,6 +235,7 @@ class SafetySupervisor:
         self.limits.mit_kd = list(p.mit_kd)
         self.limits.z_min_m = p.z_min_m
         self.limits.collision_margin = p.collision_margin
+        self.limits.contact_delta_torque = list(p.contact_delta_torque)
         self.limits.max_linear_vel_m_s = p.max_linear_vel_m_s
         self.limits.max_angular_vel_rad_s = p.max_angular_vel_rad_s
         self.limits.speed_scale = 1.0
@@ -233,6 +260,8 @@ class SafetySupervisor:
         self.trip_reason = None
         self.trip_joint = None
         self._prev_v_cmd = [0.0] * NUM_JOINTS
+        self._torque_baseline = None
+        self._delta_exceed_streak = [0] * NUM_JOINTS
         self._last_heartbeat = time.monotonic()
 
     @property
@@ -246,34 +275,68 @@ class SafetySupervisor:
         *,
         allow_trip: bool = True,
     ) -> Tuple[bool, Optional[str], List[float]]:
-        """Check measured joint efforts against configured ceilings."""
+        """Check measured joint efforts and sudden contact deviations against configured ceilings."""
         eff_max_t = self.limits.effective_max_torque()
+        eff_delta = self.limits.effective_contact_delta_torque()
         ratios = [
             round(abs(measured_torque[i]) / max(eff_max_t[i], 1e-6), 3)
             for i in range(NUM_JOINTS)
         ]
 
+        if not allow_trip:
+            # While disarmed (read-only), smoothly track resting/gravity torque so arming starts clean
+            self.sync_torque_baseline(measured_torque)
+            return False, None, ratios
+
         if (
-            not allow_trip
-            or not self.limits.collision_stop_enabled
+            not self.limits.collision_stop_enabled
             or self.collision_tripped
             or self.estop_active
         ):
+            self.sync_torque_baseline(measured_torque)
             return False, None, ratios
 
+        if self._torque_baseline is None:
+            self.sync_torque_baseline(measured_torque)
+
+        assert self._torque_baseline is not None
         for i in range(NUM_JOINTS):
             limit_i = eff_max_t[i] * self.limits.collision_margin
             ext_i = abs(external_torque[i]) if external_torque else 0.0
-            if abs(measured_torque[i]) > limit_i or ext_i > limit_i * 0.85:
+            ext_limit_i = min(limit_i * 0.65, eff_delta[i])
+            delta_i = abs(measured_torque[i] - self._torque_baseline[i])
+
+            # 1) Absolute torque ceiling or direct external contact sensor
+            if abs(measured_torque[i]) > limit_i or ext_i > ext_limit_i:
                 self.collision_tripped = True
                 self.trip_joint = i
                 self.trip_reason = (
-                    f"Over-torque detected on J{i + 1} "
-                    f"({abs(measured_torque[i]):.2f} N·m > limit {eff_max_t[i]:.2f} N·m) "
+                    f"Over-torque / contact detected on J{i + 1} "
+                    f"({abs(measured_torque[i]):.2f} N·m > limit {limit_i:.2f} N·m) "
                     "— safety stop"
                 )
                 self._prev_v_cmd = [0.0] * NUM_JOINTS
+                self._delta_exceed_streak = [0] * NUM_JOINTS
                 return True, self.trip_reason, ratios
+
+            # 2) Sensitive dynamic contact detection: sudden deviation from gravity/smooth baseline
+            if delta_i > eff_delta[i]:
+                self._delta_exceed_streak[i] += 1
+                if self._delta_exceed_streak[i] >= 2 or delta_i > eff_delta[i] * 1.35:
+                    self.collision_tripped = True
+                    self.trip_joint = i
+                    self.trip_reason = (
+                        f"Contact detected on J{i + 1} "
+                        f"(Δ{delta_i:.2f} N·m > sensitivity threshold {eff_delta[i]:.2f} N·m) "
+                        "— safety stop"
+                    )
+                    self._prev_v_cmd = [0.0] * NUM_JOINTS
+                    self._delta_exceed_streak = [0] * NUM_JOINTS
+                    return True, self.trip_reason, ratios
+            else:
+                self._delta_exceed_streak[i] = 0
+                # Slow EMA tracks smooth gravity changes during motion without masking impacts
+                self._torque_baseline[i] += 0.06 * (measured_torque[i] - self._torque_baseline[i])
 
         return False, None, ratios
 
