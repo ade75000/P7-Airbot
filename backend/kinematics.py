@@ -73,8 +73,10 @@ def _add(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[
     return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
 
-def forward_kinematics(q: List[float]) -> Tuple[List[List[float]], List[float]]:
-    """Return 3D positions of 8 skeleton points (base..J7..TCP) and TCP [x, y, z] in meters."""
+def forward_kinematics_pose(
+    q: List[float],
+) -> Tuple[List[List[float]], List[float], List[float]]:
+    """Return 8 skeleton points, TCP [x, y, z] (m), and TCP orientation quaternion [qx, qy, qz, qw]."""
     q1, q2, q3, q4, q5, q6, q7 = q[:NUM_JOINTS]
 
     p0 = (0.0, 0.0, 0.0)
@@ -109,8 +111,236 @@ def forward_kinematics(q: List[float]) -> Tuple[List[List[float]], List[float]]:
         [round(p[0], 4), round(p[1], 4), round(p[2], 4)]
         for p in (p0, p1, p2, p3, p4, p5, p6, p7)
     ]
-    tcp = points[-1]
+    tcp = [p7[0], p7[1], p7[2]]
+    quat = rot_matrix_to_quat(r)
+    return points, tcp, quat
+
+
+def forward_kinematics(q: List[float]) -> Tuple[List[List[float]], List[float]]:
+    """Return 3D positions of 8 skeleton points (base..J7..TCP) and TCP [x, y, z] in meters."""
+    points, tcp, _ = forward_kinematics_pose(q)
     return points, tcp
+
+
+def quat_normalize(q: List[float]) -> List[float]:
+    """Normalize a [qx, qy, qz, qw] quaternion (falls back to identity if degenerate)."""
+    qx, qy, qz, qw = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if n < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    return [qx / n, qy / n, qz / n, qw / n]
+
+
+def rot_matrix_to_quat(r: List[List[float]]) -> List[float]:
+    """Convert a 3x3 rotation matrix to unit quaternion [qx, qy, qz, qw]."""
+    tr = r[0][0] + r[1][1] + r[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (r[2][1] - r[1][2]) / s
+        qy = (r[0][2] - r[2][0]) / s
+        qz = (r[1][0] - r[0][1]) / s
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(max(1e-12, 1.0 + r[0][0] - r[1][1] - r[2][2])) * 2.0
+        qw = (r[2][1] - r[1][2]) / s
+        qx = 0.25 * s
+        qy = (r[0][1] + r[1][0]) / s
+        qz = (r[0][2] + r[2][0]) / s
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(max(1e-12, 1.0 + r[1][1] - r[0][0] - r[2][2])) * 2.0
+        qw = (r[0][2] - r[2][0]) / s
+        qx = (r[0][1] + r[1][0]) / s
+        qy = 0.25 * s
+        qz = (r[1][2] + r[2][1]) / s
+    else:
+        s = math.sqrt(max(1e-12, 1.0 + r[2][2] - r[0][0] - r[1][1])) * 2.0
+        qw = (r[1][0] - r[0][1]) / s
+        qx = (r[0][2] + r[2][0]) / s
+        qy = (r[1][2] + r[2][1]) / s
+        qz = 0.25 * s
+    return quat_normalize([qx, qy, qz, qw])
+
+
+def quat_to_rpy(q: List[float]) -> List[float]:
+    """Convert [qx, qy, qz, qw] to extrinsic XYZ (intrinsic ZYX) [roll, pitch, yaw] in radians."""
+    qx, qy, qz, qw = quat_normalize(q)
+    sinr_cosp = 2.0 * (qw * qx + qy * qz)
+    cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy)
+    roll = math.atan2(sinr_cosp, cosr_cosp)
+
+    sinp = max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx)))
+    pitch = math.asin(sinp)
+
+    siny_cosp = 2.0 * (qw * qz + qx * qy)
+    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
+    yaw = math.atan2(siny_cosp, cosy_cosp)
+    return [roll, pitch, yaw]
+
+
+def rpy_to_quat(rpy: List[float]) -> List[float]:
+    """Convert extrinsic XYZ (intrinsic ZYX) [roll, pitch, yaw] (rad) to [qx, qy, qz, qw]."""
+    roll, pitch, yaw = float(rpy[0]), float(rpy[1]), float(rpy[2])
+    cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
+    cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
+    cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
+    qw = cr * cp * cy + sr * sp * sy
+    qx = sr * cp * cy - cr * sp * sy
+    qy = cr * sp * cy + sr * cp * sy
+    qz = cr * cp * sy - sr * sp * cy
+    return quat_normalize([qx, qy, qz, qw])
+
+
+def quat_slerp_step(
+    q_curr: List[float],
+    q_target: List[float],
+    max_angle_rad: float,
+) -> Tuple[List[float], bool]:
+    """Move along shortest-arc SLERP from q_curr toward q_target by at most max_angle_rad."""
+    a = quat_normalize(q_curr)
+    b = quat_normalize(q_target)
+    dot = sum(a[i] * b[i] for i in range(4))
+    if dot < 0.0:
+        b = [-x for x in b]
+        dot = -dot
+    dot = min(1.0, max(-1.0, dot))
+    angle = 2.0 * math.acos(dot)
+    if angle < 1e-6 or angle <= max_angle_rad:
+        return b, False
+    t = max_angle_rad / angle
+    if dot > 0.9995:
+        out = [a[i] + t * (b[i] - a[i]) for i in range(4)]
+        return quat_normalize(out), True
+    theta_0 = math.acos(dot)
+    sin_theta_0 = math.sin(theta_0)
+    s0 = math.sin((1.0 - t) * theta_0) / sin_theta_0
+    s1 = math.sin(t * theta_0) / sin_theta_0
+    out = [s0 * a[i] + s1 * b[i] for i in range(4)]
+    return quat_normalize(out), True
+
+
+def _quat_error_rotvec(q_curr: List[float], q_target: List[float]) -> List[float]:
+    """Small-angle 3D rotation vector error from q_curr to q_target in world frame."""
+    a = quat_normalize(q_curr)
+    b = quat_normalize(q_target)
+    dot = sum(a[i] * b[i] for i in range(4))
+    if dot < 0.0:
+        b = [-x for x in b]
+    # q_err = b * conj(a)
+    ax, ay, az, aw = -a[0], -a[1], -a[2], a[3]
+    bx, by, bz, bw = b[0], b[1], b[2], b[3]
+    ex = bw * ax + bx * aw + by * az - bz * ay
+    ey = bw * ay - bx * az + by * aw + bz * ax
+    ez = bw * az + bx * ay - by * ax + bz * aw
+    ew = max(-1.0, min(1.0, bw * aw - bx * ax - by * ay - bz * az))
+    sin_half = math.sqrt(ex * ex + ey * ey + ez * ez)
+    if sin_half < 1e-9:
+        return [0.0, 0.0, 0.0]
+    angle = 2.0 * math.atan2(sin_half, ew)
+    scale = angle / sin_half
+    return [ex * scale, ey * scale, ez * scale]
+
+
+def _solve_6x6(a: List[List[float]], b: List[float]) -> List[float]:
+    """Gaussian elimination with partial pivoting for a 6x6 linear system."""
+    n = 6
+    m = [list(a[i]) + [b[i]] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[piv][col]) < 1e-12:
+            return [0.0] * n
+        m[col], m[piv] = m[piv], m[col]
+        diag = m[col][col]
+        for j in range(col, n + 1):
+            m[col][j] /= diag
+        for r in range(n):
+            if r == col:
+                continue
+            f = m[r][col]
+            for j in range(col, n + 1):
+                m[r][j] -= f * m[col][j]
+    return [m[i][n] for i in range(n)]
+
+
+def solve_cartesian_ik_step(
+    q_curr: List[float],
+    target_pos: List[float],
+    target_quat: List[float],
+    lower: List[float],
+    upper: List[float],
+    *,
+    damping: float = 0.05,
+    max_dq: float = 0.15,
+    iterations: int = 1,
+) -> List[float]:
+    """Damped least-squares (DLS) 6-DOF IK solver for the 7-DOF simulator."""
+    q = list(q_curr)
+    eps = 1e-4
+    for _ in range(max(1, int(iterations))):
+        _, cur_pos, cur_quat = forward_kinematics_pose(q)
+        pos_err = [target_pos[i] - cur_pos[i] for i in range(3)]
+        rot_err = _quat_error_rotvec(cur_quat, target_quat)
+        err6 = [
+            pos_err[0],
+            pos_err[1],
+            pos_err[2],
+            0.35 * rot_err[0],
+            0.35 * rot_err[1],
+            0.35 * rot_err[2],
+        ]
+        if sum(e * e for e in err6) < 1e-8:
+            break
+
+        jac = [[0.0] * NUM_JOINTS for _ in range(6)]
+        for j in range(NUM_JOINTS):
+            qp = list(q)
+            qp[j] += eps
+            _, p_p, q_p = forward_kinematics_pose(qp)
+            dp = [(p_p[i] - cur_pos[i]) / eps for i in range(3)]
+            dr = [v / eps for v in _quat_error_rotvec(cur_quat, q_p)]
+            for i in range(3):
+                jac[i][j] = dp[i]
+                jac[3 + i][j] = 0.35 * dr[i]
+
+        jjt = [[0.0] * 6 for _ in range(6)]
+        for r in range(6):
+            for c in range(6):
+                jjt[r][c] = sum(jac[r][k] * jac[c][k] for k in range(NUM_JOINTS))
+            jjt[r][r] += damping * damping
+
+        y = _solve_6x6(jjt, err6)
+        dq = [sum(jac[r][j] * y[r] for r in range(6)) for j in range(NUM_JOINTS)]
+        max_step = max(abs(x) for x in dq)
+        if max_step > max_dq:
+            s = max_dq / max_step
+            dq = [x * s for x in dq]
+
+        old_cost = sum(e * e for e in err6)
+        step_scale = 1.0
+        accepted = False
+        for _ in range(4):
+            q_cand = [
+                min(max(q[i] + dq[i] * step_scale, lower[i]), upper[i])
+                for i in range(NUM_JOINTS)
+            ]
+            _, c_pos, c_quat = forward_kinematics_pose(q_cand)
+            c_pe = [target_pos[i] - c_pos[i] for i in range(3)]
+            c_re = _quat_error_rotvec(c_quat, target_quat)
+            c_err = [
+                c_pe[0],
+                c_pe[1],
+                c_pe[2],
+                0.35 * c_re[0],
+                0.35 * c_re[1],
+                0.35 * c_re[2],
+            ]
+            if sum(e * e for e in c_err) <= old_cost + 1e-9:
+                q = q_cand
+                accepted = True
+                break
+            step_scale *= 0.5
+        if not accepted:
+            break
+    return q
 
 
 def gravity_torque_estimate(q: List[float]) -> List[float]:

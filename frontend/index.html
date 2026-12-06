@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AIRBOT P7 · Interface de Contrôle Sécurisée (7 axes)</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <!-- Sticky Safety Header -->
@@ -92,6 +92,9 @@
         <button class="seg-btn active" data-mode="position_mit" title="Commande en position temps réel avec plafond d'effort et de vitesse">
           Servo (Temps réel)
         </button>
+        <button class="seg-btn" data-mode="cartesian" title="Asservissement cartésien de l'outil : position X, Y, Z et rotations Roulis, Tangage, Lacet">
+          Outil (XYZ + Rot.)
+        </button>
         <button class="seg-btn" data-mode="ptp" title="Trajectoire planifiée Point-à-Point (Controller.planning_control)">
           PTP (Point-à-Point)
         </button>
@@ -174,6 +177,90 @@
         </div>
 
         <div id="position-controls" class="joint-controls"></div>
+        <div id="cartesian-controls" class="cart-panel hidden">
+          <div class="cart-limits-bar">
+            <span id="cart-speed-readout">Vitesse outil ≤ 6 cm/s · Rotation ≤ 12.6 °/s</span>
+            <button class="btn btn-sm btn-ghost" id="btn-cart-sync">Copier pose actuelle</button>
+          </div>
+          <div class="cart-steps">
+            <label>Pas position
+              <select id="cart-pos-step">
+                <option value="5">5 mm</option>
+                <option value="10" selected>10 mm</option>
+                <option value="25">25 mm</option>
+                <option value="50">50 mm</option>
+              </select>
+            </label>
+            <label>Pas rotation
+              <select id="cart-rot-step">
+                <option value="2">2°</option>
+                <option value="5" selected>5°</option>
+                <option value="10">10°</option>
+                <option value="15">15°</option>
+              </select>
+            </label>
+          </div>
+          <div class="cart-axes">
+            <div class="cart-row" data-axis="x">
+              <div class="cart-meta"><strong>X (Avant/Arrière)</strong><span class="joint-val" id="cart-cur-x">0.0 mm</span></div>
+              <div class="cart-inputs">
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="x" data-sign="-1">− X</button>
+                <input type="number" id="cart-tgt-x" step="1" value="0" />
+                <span class="cart-unit">mm</span>
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="x" data-sign="1">+ X</button>
+              </div>
+            </div>
+            <div class="cart-row" data-axis="y">
+              <div class="cart-meta"><strong>Y (Gauche/Droite)</strong><span class="joint-val" id="cart-cur-y">0.0 mm</span></div>
+              <div class="cart-inputs">
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="y" data-sign="-1">− Y</button>
+                <input type="number" id="cart-tgt-y" step="1" value="0" />
+                <span class="cart-unit">mm</span>
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="y" data-sign="1">+ Y</button>
+              </div>
+            </div>
+            <div class="cart-row" data-axis="z">
+              <div class="cart-meta"><strong>Z (Haut/Bas)</strong><span class="joint-val" id="cart-cur-z">0.0 mm</span></div>
+              <div class="cart-inputs">
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="z" data-sign="-1">− Z</button>
+                <input type="number" id="cart-tgt-z" step="1" value="0" />
+                <span class="cart-unit">mm</span>
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="z" data-sign="1">+ Z</button>
+              </div>
+            </div>
+            <div class="cart-row" data-axis="roll">
+              <div class="cart-meta"><strong>Rx · Roulis (Roll)</strong><span class="joint-val" id="cart-cur-roll">0.0°</span></div>
+              <div class="cart-inputs">
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="roll" data-sign="-1">− Rx</button>
+                <input type="number" id="cart-tgt-roll" step="1" value="0" />
+                <span class="cart-unit">°</span>
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="roll" data-sign="1">+ Rx</button>
+              </div>
+            </div>
+            <div class="cart-row" data-axis="pitch">
+              <div class="cart-meta"><strong>Ry · Tangage (Pitch)</strong><span class="joint-val" id="cart-cur-pitch">0.0°</span></div>
+              <div class="cart-inputs">
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="pitch" data-sign="-1">− Ry</button>
+                <input type="number" id="cart-tgt-pitch" step="1" value="0" />
+                <span class="cart-unit">°</span>
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="pitch" data-sign="1">+ Ry</button>
+              </div>
+            </div>
+            <div class="cart-row" data-axis="yaw">
+              <div class="cart-meta"><strong>Rz · Lacet (Yaw)</strong><span class="joint-val" id="cart-cur-yaw">0.0°</span></div>
+              <div class="cart-inputs">
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="yaw" data-sign="-1">− Rz</button>
+                <input type="number" id="cart-tgt-yaw" step="1" value="0" />
+                <span class="cart-unit">°</span>
+                <button class="btn btn-sm btn-ghost cart-jog" data-axis="yaw" data-sign="1">+ Rz</button>
+              </div>
+            </div>
+          </div>
+          <div class="cart-actions">
+            <button class="btn btn-sm btn-primary" id="btn-cart-apply">Aller à la pose cible (XYZ + Rot.)</button>
+          </div>
+          <div class="modal-error hidden" id="cart-error"></div>
+        </div>
         <div id="ptp-controls" class="ptp-panel hidden">
           <div class="ptp-sliders" id="ptp-joint-sliders"></div>
           <div class="ptp-scaling">
@@ -375,6 +462,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

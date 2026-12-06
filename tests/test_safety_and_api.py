@@ -95,10 +95,11 @@ class FakeP7Client:
         return _FakeFirmware()
 
     def get_arm_joint_state(self) -> _FakeJointState:
+        effs = list(self.spike_torque) if getattr(self, "spike_torque", None) is not None else [0.5] * NUM_JOINTS
         return _FakeJointState(
             angles=list(self.q),
             velocities=[0.0] * NUM_JOINTS,
-            efforts=[0.5] * NUM_JOINTS,
+            efforts=effs,
         )
 
     def get_arm_motor_state(self) -> _FakeMotorState:
@@ -145,7 +146,22 @@ class FakeP7Client:
         return True
 
     def get_end_pose(self) -> Any:
+        if getattr(self, "end_pose", None) is not None:
+            return self.end_pose
         return None
+
+    def move_end_pose(self, pose: Any, options: Any = None, timeout_ms: int = 500) -> bool:
+        self.calls.append("move_end_pose")
+        self.moved = True
+        self.last_cartesian_pose = pose
+        self.last_cartesian_opts = options
+        if isinstance(pose, dict):
+            from types import SimpleNamespace
+            self.end_pose = SimpleNamespace(
+                position=tuple(pose["position"]),
+                orientation=tuple(pose["orientation"]),
+            )
+        return True
 
     def acquire_control(self, lease_ms: int = 15000, renew_period_s: float = 5.0) -> bool:
         self.calls.append("acquire_control")
@@ -651,3 +667,71 @@ def test_p7_real_driver_j4_moves_both_directions_without_fk_z_floor_block():
         snap2 = ctrl.step_once(0.02)
     assert snap2["safety"]["active_clamps"]["z_floor"] is False
     assert fake.q[3] > prev_j4
+
+
+def test_p7_cartesian_pose_control_readonly_and_armed_limits():
+    from types import SimpleNamespace
+    import math
+
+    fake = FakeP7Client()
+    fake.end_pose = SimpleNamespace(
+        position=(0.30, 0.05, 0.35),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+    )
+    drv = AirbotP7Driver(backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: fake)
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+
+    # Must start read-only and reject Cartesian motion commands
+    assert ctrl.control_armed is False
+    try:
+        ctrl.handle_cartesian_command({"delta": {"z_mm": 20}})
+        assert False, "Cartesian move must fail while disarmed"
+    except RuntimeError:
+        pass
+    assert "move_end_pose" not in fake.calls
+
+    # Arm and switch to cartesian mode -> zero jump on first tick
+    ctrl.arm_control()
+    ctrl.set_mode("cartesian")
+    snap0 = ctrl.step_once(0.02)
+    assert snap0["mode"] == "cartesian"
+    assert "move_end_pose" in fake.calls
+    assert abs(fake.last_cartesian_pose["position"][2] - 0.35) < 1e-4
+
+    # Command a large +100 mm Z and +30 deg pitch move -> strictly rate-limited in linear & angular velocity
+    ctrl.handle_cartesian_command({"delta": {"z_mm": 100.0, "pitch_deg": 30.0}})
+    snap1 = ctrl.step_once(0.02)
+    assert snap1["safety"]["active_clamps"]["velocity"] is True
+    dz = fake.last_cartesian_pose["position"][2] - 0.35
+    max_step = ctrl.supervisor.limits.effective_max_linear_vel() * 0.02
+    assert 0.0 < dz <= max_step + 1e-6
+    assert len(fake.last_cartesian_opts["eff"]) == 7
+    assert fake.last_cartesian_opts["eff"] == ctrl.supervisor.limits.effective_max_torque()
+
+    # Over-torque collision stop must still trip immediately in Cartesian mode
+    fake.spike_torque = [0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ctrl.step_once(0.02)
+    assert ctrl.supervisor.collision_tripped is True
+    assert ctrl.control_armed is False
+    assert "set_arm_emergency_stop:True" in fake.calls
+
+
+def test_sim_cartesian_moves_tcp_xyz_and_rpy():
+    ctrl = RobotController()
+    ctrl.arm_control()
+    ctrl.set_mode("cartesian")
+    snap0 = ctrl.get_snapshot()
+    start_pos = list(snap0["cartesian"]["position"])
+    start_pitch = snap0["cartesian"]["rpy_deg"][1]
+
+    # Move +40 mm in Z and -15 deg in Pitch in Simulation
+    ctrl.handle_cartesian_command({"delta": {"z_mm": 40.0, "pitch_deg": -15.0}})
+    for _ in range(120):
+        # Advance simulator wall clock by one 20 ms tick
+        ctrl.driver._last_t -= 0.02
+        snap = ctrl.step_once(0.02)
+
+    end_pos = snap["cartesian"]["position"]
+    end_pitch = snap["cartesian"]["rpy_deg"][1]
+    assert end_pos[2] > start_pos[2] + 0.015
+    assert end_pitch < start_pitch - 3.0

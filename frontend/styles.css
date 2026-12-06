@@ -982,3 +982,99 @@ input[type="range"] {
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* Cartesian Tool Pose Control */
+.cart-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cart-limits-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.cart-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cart-steps label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+
+.cart-steps select {
+  padding: 4px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12px;
+  background: #fff;
+}
+
+.cart-axes {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cart-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  background: #fcfdff;
+}
+
+.cart-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12.5px;
+  margin-bottom: 5px;
+}
+
+.cart-inputs {
+  display: grid;
+  grid-template-columns: 56px 1fr auto 56px;
+  align-items: center;
+  gap: 6px;
+}
+
+.cart-inputs input[type="number"] {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 13px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cart-unit {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 22px;
+}
+
+.cart-actions {
+  display: flex;
+  justify-content: flex-end;
+}

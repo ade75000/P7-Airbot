@@ -34,6 +34,7 @@ class RobotState:
     arm_sn: str = ""
     eef_type: str = ""
     tcp_measured: Optional[List[float]] = None
+    tcp_orientation_measured: Optional[List[float]] = None
 
 
 class RobotDriver(ABC):
@@ -75,6 +76,15 @@ class RobotDriver(ABC):
         torque_limit: List[float],
     ) -> None:
         """Send a single safety-clamped 7-DOF servo/effort-limited joint command."""
+
+    def send_servo_cartesian(
+        self,
+        position: List[float],
+        orientation: List[float],
+        torque_limit: List[float],
+    ) -> None:
+        """Send a single safety-clamped Cartesian end-effector pose command (XYZ + quaternion XYZW)."""
+        raise NotImplementedError("Cartesian servo mode not implemented by this driver.")
 
     @abstractmethod
     def enter_gravity_compensation(self) -> None:

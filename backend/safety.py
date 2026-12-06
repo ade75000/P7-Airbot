@@ -19,6 +19,8 @@ from .kinematics import (
     JOINT_RATED_TORQUE,
     NUM_JOINTS,
     forward_kinematics,
+    quat_normalize,
+    quat_slerp_step,
 )
 
 
@@ -35,6 +37,8 @@ class SafetyProfile:
     vel_scaling_ptp: float        # velocity_scaling_factor for PTP planning
     z_min_m: float                # Virtual table floor (meters)
     collision_margin: float       # Trip at collision_margin * max_torque
+    max_linear_vel_m_s: float = 0.06     # Max Cartesian tool linear speed (m/s)
+    max_angular_vel_rad_s: float = 0.22  # Max Cartesian tool angular speed (rad/s)
 
 
 SAFETY_PROFILES: Dict[str, SafetyProfile] = {
@@ -50,6 +54,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         vel_scaling_ptp=0.08,
         z_min_m=0.08,
         collision_margin=0.95,
+        max_linear_vel_m_s=0.06,
+        max_angular_vel_rad_s=0.22,
     ),
     "collaboratif": SafetyProfile(
         id="collaboratif",
@@ -63,6 +69,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         vel_scaling_ptp=0.15,
         z_min_m=0.06,
         collision_margin=0.95,
+        max_linear_vel_m_s=0.14,
+        max_angular_vel_rad_s=0.45,
     ),
     "atelier": SafetyProfile(
         id="atelier",
@@ -76,6 +84,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         vel_scaling_ptp=0.25,
         z_min_m=0.04,
         collision_margin=0.98,
+        max_linear_vel_m_s=0.25,
+        max_angular_vel_rad_s=0.75,
     ),
 }
 
@@ -98,6 +108,14 @@ class SafetyLimits:
     collision_stop_enabled: bool = True
     collision_margin: float = 0.95
     watchdog_timeout_s: float = 2.0
+    max_linear_vel_m_s: float = 0.06
+    max_angular_vel_rad_s: float = 0.22
+
+    def effective_max_linear_vel(self) -> float:
+        return round(self.max_linear_vel_m_s * self.speed_scale, 4)
+
+    def effective_max_angular_vel(self) -> float:
+        return round(self.max_angular_vel_rad_s * self.speed_scale, 4)
 
     def effective_max_vel(self) -> List[float]:
         return [round(v * self.speed_scale, 4) for v in self.max_vel]
@@ -156,6 +174,16 @@ class SafeCommand:
     blocked_z_floor: bool = False
 
 
+@dataclass
+class SafeCartesianCommand:
+    position: List[float]
+    orientation: List[float]
+    torque_limit: List[float]
+    clamped_velocity: bool = False
+    clamped_workspace: bool = False
+    blocked_z_floor: bool = False
+
+
 class SafetySupervisor:
     """Enforces 7-DOF velocity, acceleration, torque, workspace, and collision limits."""
 
@@ -181,6 +209,8 @@ class SafetySupervisor:
         self.limits.mit_kd = list(p.mit_kd)
         self.limits.z_min_m = p.z_min_m
         self.limits.collision_margin = p.collision_margin
+        self.limits.max_linear_vel_m_s = p.max_linear_vel_m_s
+        self.limits.max_angular_vel_rad_s = p.max_angular_vel_rad_s
         self.limits.speed_scale = 1.0
         self.limits.torque_scale = 1.0
         self.limits.stiffness_scale = 1.0
@@ -412,5 +442,75 @@ class SafetySupervisor:
             torque_limit=eff_torque,
             clamped_velocity=clamped_vel,
             clamped_joint_bounds=clamped_bounds,
+            blocked_z_floor=blocked_z,
+        )
+
+    def compute_safe_cartesian_command(
+        self,
+        curr_pos: List[float],
+        curr_quat: List[float],
+        goal_pos: List[float],
+        goal_quat: List[float],
+        dt: float,
+        *,
+        enforce_z_floor: bool = True,
+    ) -> SafeCartesianCommand:
+        """Rate-limited Cartesian pose step (XYZ + quaternion SLERP) with workspace & effort ceilings."""
+        eff_torque = self.limits.effective_max_torque()
+        c_pos = [float(curr_pos[i]) for i in range(3)]
+        c_quat = quat_normalize(curr_quat)
+
+        if not self.is_safe_to_move or dt <= 0.0:
+            return SafeCartesianCommand(
+                position=c_pos,
+                orientation=c_quat,
+                torque_limit=eff_torque,
+            )
+
+        # Workspace reach bounds (m)
+        g_pos = [
+            min(max(float(goal_pos[0]), -0.85), 0.85),
+            min(max(float(goal_pos[1]), -0.85), 0.85),
+            min(max(float(goal_pos[2]), -0.35), 1.05),
+        ]
+        clamped_ws = any(abs(g_pos[i] - float(goal_pos[i])) > 1e-6 for i in range(3))
+        reach = math.sqrt(g_pos[0] ** 2 + g_pos[1] ** 2 + (g_pos[2] - 0.145) ** 2)
+        if reach > 0.90:
+            scale = 0.90 / reach
+            g_pos = [
+                g_pos[0] * scale,
+                g_pos[1] * scale,
+                0.145 + (g_pos[2] - 0.145) * scale,
+            ]
+            clamped_ws = True
+
+        # Linear velocity clamp
+        dx = [g_pos[i] - c_pos[i] for i in range(3)]
+        dist = math.sqrt(dx[0] ** 2 + dx[1] ** 2 + dx[2] ** 2)
+        max_lin_step = self.limits.effective_max_linear_vel() * dt
+        clamped_vel = False
+        if dist > max_lin_step and dist > 1e-9:
+            s = max_lin_step / dist
+            next_pos = [c_pos[i] + dx[i] * s for i in range(3)]
+            clamped_vel = True
+        else:
+            next_pos = list(g_pos)
+
+        # Angular velocity clamp via shortest-arc quaternion SLERP
+        max_ang_step = self.limits.effective_max_angular_vel() * dt
+        next_quat, ang_clamped = quat_slerp_step(c_quat, goal_quat, max_ang_step)
+        clamped_vel = clamped_vel or ang_clamped
+
+        blocked_z = False
+        if enforce_z_floor and next_pos[2] < self.limits.z_min_m and next_pos[2] < c_pos[2]:
+            next_pos[2] = max(c_pos[2], self.limits.z_min_m)
+            blocked_z = True
+
+        return SafeCartesianCommand(
+            position=next_pos,
+            orientation=next_quat,
+            torque_limit=eff_torque,
+            clamped_velocity=clamped_vel,
+            clamped_workspace=clamped_ws,
             blocked_z_floor=blocked_z,
         )
