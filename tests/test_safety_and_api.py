@@ -625,3 +625,29 @@ def test_p7_readonly_never_trips_estop_on_j2_gravity_or_spike():
     assert ctrl.supervisor.collision_tripped is True
     assert ctrl.control_armed is False
     assert "set_arm_emergency_stop:True" in fake.calls
+
+
+def test_p7_real_driver_j4_moves_both_directions_without_fk_z_floor_block():
+    fake = FakeP7Client()
+    fake.q = [1.153, -1.291, -0.092, -0.994, -0.084, -0.377, -1.531]
+    drv = AirbotP7Driver(backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: fake)
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+    ctrl.arm_control()
+
+    # Command J4 more negative (raising elbow on real P7, which approximate FK falsely flagged as z_floor)
+    q_up = list(fake.q)
+    q_up[3] -= 0.25
+    ctrl.set_target_joint_q(q_up)
+    snap = ctrl.step_once(0.02)
+    assert snap["safety"]["active_clamps"]["z_floor"] is False
+    assert fake.q[3] < -0.994
+
+    # Command J4 more positive (other direction) -> also moves cleanly after smooth accel ramp
+    prev_j4 = fake.q[3]
+    q_down = list(fake.q)
+    q_down[3] += 0.25
+    ctrl.set_target_joint_q(q_down)
+    for _ in range(5):
+        snap2 = ctrl.step_once(0.02)
+    assert snap2["safety"]["active_clamps"]["z_floor"] is False
+    assert fake.q[3] > prev_j4
