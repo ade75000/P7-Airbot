@@ -76,13 +76,13 @@ class RobotController:
         driver: Optional[RobotDriver] = None,
         *,
         endpoint_label: Optional[str] = None,
-        auto_arm_sim: bool = True,
+        auto_arm_sim: bool = False,
     ) -> None:
         self.driver: RobotDriver = driver or SimDriver()
         self.driver.connect()
         self.supervisor = SafetySupervisor(SafetyLimits())
 
-        # CRITICAL SAFETY RULE: real hardware ALWAYS starts in read-only (disarmed) mode
+        # CRITICAL SAFETY RULE: ALL backends ALWAYS start locked (read-only, control_armed=False)
         self.control_armed: bool = False
         if self.driver.driver_type == "simulation" and auto_arm_sim:
             self.driver.acquire_control()
@@ -107,6 +107,10 @@ class RobotController:
         self.target_gripper: float = state.gripper_ratio
         self.gripper_max_speed_mms: float = 50.0
         self.gripper_max_effort: float = 3.0
+        self.ptp_target_q: List[float] = list(state.q)
+        self.ptp_vel_scale: float = 0.10
+        self.ptp_acc_scale: float = 0.15
+        self.ptp_active: bool = False
 
         self.torque_ratios: List[float] = [0.0] * NUM_JOINTS
         self.velocity_ratios: List[float] = [0.0] * NUM_JOINTS
@@ -248,6 +252,30 @@ class RobotController:
                 "joint_bounds": False,
                 "z_floor": False,
             }
+        elif self.control_mode == "ptp":
+            if self.driver.driver_type == "simulation":
+                cmd = self.supervisor.compute_safe_position_command(
+                    self.state.q, self.target_q, dt
+                )
+                self.driver.send_servo_joint(
+                    cmd.q_cmd, cmd.v_cmd, cmd.kp, cmd.kd, cmd.torque_limit
+                )
+                self.active_clamps = {
+                    "velocity": cmd.clamped_velocity,
+                    "torque_window": cmd.clamped_torque_window,
+                    "joint_bounds": cmd.clamped_joint_bounds,
+                    "z_floor": cmd.blocked_z_floor,
+                }
+                if all(abs(self.state.q[i] - self.target_q[i]) < 0.01 for i in range(NUM_JOINTS)):
+                    self.ptp_active = False
+            else:
+                # Real P7 executes the planned PTP trajectory onboard; we only monitor safety/telemetry
+                self.active_clamps = {
+                    "velocity": False,
+                    "torque_window": False,
+                    "joint_bounds": False,
+                    "z_floor": False,
+                }
         elif self.control_mode == "velocity":
             cmd = self.supervisor.compute_safe_velocity_command(
                 self.state.q, self.target_v, dt
@@ -407,21 +435,94 @@ class RobotController:
     def apply_pose(self, pose_id: str) -> None:
         if pose_id not in SAFE_POSES:
             raise ValueError(f"Position inconnue: {pose_id}")
-        self._ensure_armed()
         pose = SAFE_POSES[pose_id]
+        if self.control_mode == "ptp":
+            self.ptp_target_q = list(pose["q"])
+            self.log_event(
+                "info",
+                f"Cible PTP préparée : « {pose['name']} ». Cliquez sur « Exécuter le mouvement PTP » pour lancer.",
+            )
+            return
+        self._ensure_armed()
         self.set_target_joint_q(list(pose["q"]))
         self.log_event("info", f"Déplacement doux vers la position « {pose['name']} ».")
 
+    def handle_ptp_command(self, payload: Dict[str, Any]) -> None:
+        """Stage or execute a planned PTP trajectory with speed, acceleration, effort, and Z-floor safety."""
+        if "velocity_scaling" in payload:
+            self.ptp_vel_scale = max(0.05, min(0.50, float(payload["velocity_scaling"])))
+        if "acceleration_scaling" in payload:
+            self.ptp_acc_scale = max(0.05, min(0.50, float(payload["acceleration_scaling"])))
+
+        if "pose" in payload:
+            pose_id = str(payload["pose"])
+            if pose_id not in SAFE_POSES:
+                raise ValueError(f"Position inconnue: {pose_id}")
+            raw_q = list(SAFE_POSES[pose_id]["q"])
+        elif "q" in payload:
+            if len(payload["q"]) != NUM_JOINTS:
+                raise ValueError(f"{NUM_JOINTS} angles articulaires requis pour le mode PTP")
+            raw_q = [float(x) for x in payload["q"]]
+        elif payload.get("action") == "sync_current":
+            self.ptp_target_q = list(self.state.q)
+            self.log_event("info", "Cible PTP synchronisée sur la position actuelle du bras.")
+            return
+        else:
+            raw_q = list(self.ptp_target_q)
+
+        lower = self.supervisor.limits.soft_lower()
+        upper = self.supervisor.limits.soft_upper()
+        q_clamped = [min(max(raw_q[i], lower[i]), upper[i]) for i in range(NUM_JOINTS)]
+        self.ptp_target_q = q_clamped
+
+        if payload.get("preview_only"):
+            return
+
+        self._ensure_armed()
+
+        # Virtual Z-floor check before dispatching planned trajectory
+        _, tcp = forward_kinematics(q_clamped)
+        if tcp[2] < self.supervisor.limits.z_min_m:
+            raise RuntimeError(
+                f"Cible PTP refusée : hauteur outil ({tcp[2] * 100:.1f} cm) sous le plancher virtuel "
+                f"({self.supervisor.limits.z_min_m * 100:.0f} cm)."
+            )
+
+        if self.control_mode != "ptp":
+            self.set_mode("ptp")
+
+        eff_torque = self.supervisor.limits.effective_max_torque()
+        self.driver.send_ptp_joint(
+            q_clamped,
+            eff_torque,
+            velocity_scaling=self.ptp_vel_scale,
+            acceleration_scaling=self.ptp_acc_scale,
+        )
+        self.target_q = list(q_clamped)
+        self.ptp_active = True
+        self.log_event(
+            "info",
+            f"Trajectoire PTP lancée (vitesse {int(self.ptp_vel_scale * 100)} %, "
+            f"accélération {int(self.ptp_acc_scale * 100)} %, couple plafonné).",
+        )
+
     def set_profile(self, profile_id: str) -> None:
         profile = self.supervisor.apply_profile(profile_id)
-        # Keep gripper speed/effort aligned with the chosen safety profile
+        # Keep gripper & PTP scaling aligned with the chosen safety profile
         gripper_presets = {
             "debutant": (50.0, 3.0),
             "collaboratif": (100.0, 6.0),
             "atelier": (160.0, 10.0),
         }
+        ptp_presets = {
+            "debutant": (0.10, 0.15),
+            "collaboratif": (0.20, 0.25),
+            "atelier": (0.35, 0.40),
+        }
         if profile_id in gripper_presets:
             self.gripper_max_speed_mms, self.gripper_max_effort = gripper_presets[profile_id]
+        if profile_id in ptp_presets:
+            self.ptp_vel_scale, self.ptp_acc_scale = ptp_presets[profile_id]
         if self.control_armed:
             self.driver.apply_speed_limits(self.supervisor.limits.effective_max_vel())
         self.log_event("info", f"Profil de sécurité appliqué : {profile.name}.")
@@ -450,11 +551,17 @@ class RobotController:
         )
 
     def set_mode(self, mode: str) -> None:
-        if mode not in ("position_mit", "velocity", "gravity_comp"):
+        if mode not in ("position_mit", "ptp", "velocity", "gravity_comp"):
             raise ValueError(f"Mode inconnu: {mode}")
         self._ensure_armed()
         if mode == self.control_mode:
             return
+        if self.control_mode == "gravity_comp":
+            self.driver.exit_gravity_compensation()
+        elif self.control_mode == "ptp":
+            self.driver.exit_ptp_mode()
+            self.ptp_active = False
+
         if mode == "gravity_comp":
             self.driver.enter_gravity_compensation()
             self.target_v = [0.0] * NUM_JOINTS
@@ -462,9 +569,17 @@ class RobotController:
                 "info",
                 "Mode Compensation de gravité activé : vous pouvez guider le bras P7 à la main.",
             )
+        elif mode == "ptp":
+            self.driver.enter_ptp_mode()
+            self.target_q = list(self.state.q)
+            self.ptp_target_q = list(self.state.q)
+            self.target_v = [0.0] * NUM_JOINTS
+            self.ptp_active = False
+            self.log_event(
+                "info",
+                "Mode PTP (Point-à-Point planifié) activé : préparez la cible puis cliquez sur « Exécuter PTP ».",
+            )
         else:
-            if self.control_mode == "gravity_comp":
-                self.driver.exit_gravity_compensation()
             self.target_q = list(self.state.q)
             self.target_v = [0.0] * NUM_JOINTS
             label = "Position sécurisée (Servo/Effort)" if mode == "position_mit" else "Vitesse limitée"
@@ -486,17 +601,12 @@ class RobotController:
         self.state = self.driver.read_state()
         self.target_q = list(self.state.q)
         self.target_v = [0.0] * NUM_JOINTS
-        if self.driver.driver_type == "simulation":
-            self.driver.acquire_control()
-            self.control_armed = True
-            self.log_event("info", "Sécurité réarmée (Simulation) : prêt à recevoir des consignes.")
-        else:
-            # On real P7, stay safely in IDLE / read-only after reset until user explicitly re-arms
-            self.control_armed = False
-            self.log_event(
-                "info",
-                "Arrêt d'urgence levé : le P7 reste en IDLE (Lecture seule). Cliquez sur « Activer le pilotage » pour reprendre.",
-            )
+        # Always stay safely locked (read-only) after reset until user explicitly arms
+        self.control_armed = False
+        self.log_event(
+            "info",
+            "Arrêt d'urgence levé : le bras reste verrouillé (Lecture seule). Cliquez sur « Activer le pilotage » pour reprendre.",
+        )
 
     def inject_obstacle(self, joint_index: int = 1, torque_nm: Optional[float] = None) -> None:
         if self.driver.driver_type != "simulation":
@@ -544,35 +654,36 @@ class RobotController:
         self.target_v = [0.0] * NUM_JOINTS
         self.control_mode = "position_mit"
 
-        if self.driver.driver_type == "simulation":
-            self.driver.acquire_control()
-            self.control_armed = True
-        else:
-            self.control_armed = False
+        # Always start locked (read-only) after switching driver
+        self.control_armed = False
 
         self.connection_info = {
             "driver": self.driver.driver_type,
             "endpoint": endpoint,
             "connected": True,
         }
-        if self.control_armed:
-            self.log_event("info", f"Connecté à : {endpoint}.")
-        else:
-            self.log_event(
-                "info",
-                f"Connecté en LECTURE SEULE à {endpoint} (FSM={self.state.fsm_state}, "
-                f"contrôleur={self.state.controller_state}). Aucun mouvement envoyé.",
-            )
+        self.log_event(
+            "info",
+            f"Connecté en LECTURE SEULE à {endpoint} (FSM={self.state.fsm_state}, "
+            f"contrôleur={self.state.controller_state}). Aucun mouvement envoyé.",
+        )
         return self.connection_info
 
     def get_snapshot(self) -> Dict[str, Any]:
         points, fk_tcp = forward_kinematics(self.state.q)
-        _, target_tcp = forward_kinematics(self.target_q)
+        preview_q = self.ptp_target_q if self.control_mode == "ptp" else self.target_q
+        _, target_tcp = forward_kinematics(preview_q)
         tcp = self.state.tcp_measured if self.state.tcp_measured is not None else fk_tcp
         return {
             "connection": self.connection_info,
             "mode": self.control_mode,
             "control_armed": self.control_armed,
+            "ptp": {
+                "target_q": [round(x, 4) for x in self.ptp_target_q],
+                "velocity_scaling": round(self.ptp_vel_scale, 3),
+                "acceleration_scaling": round(self.ptp_acc_scale, 3),
+                "active": self.ptp_active,
+            },
             "service": {
                 "fsm_state": self.state.fsm_state,
                 "controller_state": self.state.controller_state,

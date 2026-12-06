@@ -39,6 +39,15 @@
   const telemetryGrid = document.getElementById("telemetry-grid");
   const poseGrid = document.getElementById("pose-grid");
   const posControls = document.getElementById("position-controls");
+  const ptpControls = document.getElementById("ptp-controls");
+  const ptpJointSliders = document.getElementById("ptp-joint-sliders");
+  const sliderPtpVel = document.getElementById("slider-ptp-vel");
+  const valPtpVel = document.getElementById("val-ptp-vel");
+  const sliderPtpAcc = document.getElementById("slider-ptp-acc");
+  const valPtpAcc = document.getElementById("val-ptp-acc");
+  const btnPtpSync = document.getElementById("btn-ptp-sync");
+  const btnPtpExec = document.getElementById("btn-ptp-exec");
+  const ptpError = document.getElementById("ptp-error");
   const velControls = document.getElementById("velocity-controls");
   const gravNotice = document.getElementById("gravity-notice");
   const ctrlPanelTitle = document.getElementById("ctrl-panel-title");
@@ -183,6 +192,42 @@
       });
     }
 
+    // PTP staged target sliders (preview in 3D without moving until Execute PTP)
+    const ptpInitQ = (snap.ptp && snap.ptp.target_q) || snap.state.q;
+    ptpJointSliders.innerHTML = names
+      .map((name, i) => {
+        const minDeg = Math.round(lower[i] * RAD2DEG);
+        const maxDeg = Math.round(upper[i] * RAD2DEG);
+        const curDeg = Math.round((ptpInitQ[i] || 0) * RAD2DEG);
+        return `
+        <div class="joint-row">
+          <div class="joint-row-top">
+            <span class="joint-name">${name}</span>
+            <span class="joint-val" id="ptp-val-${i}">cible ${curDeg}°</span>
+          </div>
+          <input type="range" id="ptp-slider-${i}" min="${minDeg}" max="${maxDeg}" step="1" value="${curDeg}" />
+        </div>`;
+      })
+      .join("");
+
+    for (let i = 0; i < numJoints; i++) {
+      const sl = document.getElementById(`ptp-slider-${i}`);
+      sl.addEventListener("pointerdown", () => draggingSlider.add(`ptp_${i}`));
+      sl.addEventListener("pointerup", () => draggingSlider.delete(`ptp_${i}`));
+      sl.addEventListener("input", () => {
+        const lbl = document.getElementById(`ptp-val-${i}`);
+        if (lbl) lbl.textContent = `cible ${sl.value}°`;
+      });
+      sl.addEventListener("change", () => {
+        draggingSlider.delete(`ptp_${i}`);
+        const q = [];
+        for (let k = 0; k < numJoints; k++) {
+          q.push(Number(document.getElementById(`ptp-slider-${k}`).value) * DEG2RAD);
+        }
+        apiPost("/api/ptp", { q, preview_only: true });
+      });
+    }
+
     velControls.innerHTML = names
       .map(
         (name, i) => `
@@ -264,6 +309,7 @@
       const sl = document.getElementById(`pos-slider-${i}`);
       if (sl) sl.disabled = !canCommand;
     }
+    btnPtpExec.disabled = !canCommand;
     velControls.querySelectorAll(".jog-btn").forEach((b) => (b.disabled = !canCommand));
     gripperSlider.disabled = !canCommand;
     document.querySelectorAll(".gripper-btn").forEach((b) => {
@@ -285,19 +331,46 @@
       b.classList.toggle("active", b.dataset.mode === snap.mode);
     });
     posControls.classList.toggle("hidden", snap.mode !== "position_mit");
+    ptpControls.classList.toggle("hidden", snap.mode !== "ptp");
     velControls.classList.toggle("hidden", snap.mode !== "velocity");
     gravNotice.classList.toggle("hidden", snap.mode !== "gravity_comp");
     if (snap.mode === "position_mit") {
-      ctrlPanelTitle.textContent = "Pilotage articulaire (Position sécurisée)";
+      ctrlPanelTitle.textContent = "Pilotage articulaire (Servo temps réel)";
       ctrlPanelSub.textContent = armed
         ? "Déplacez les curseurs : la vitesse et le couple restent plafonnés."
         : "Lecture seule : activez le pilotage pour déplacer le bras.";
+    } else if (snap.mode === "ptp") {
+      ctrlPanelTitle.textContent = "Pilotage PTP (Point-à-Point planifié)";
+      ctrlPanelSub.textContent =
+        "Réglez les angles cibles (cercle bleu en 3D), puis cliquez sur « Exécuter le mouvement PTP ».";
     } else if (snap.mode === "velocity") {
       ctrlPanelTitle.textContent = "Pilotage en vitesse limitée (Jog homme-mort)";
       ctrlPanelSub.textContent = "Maintenez − ou + : le bras s'arrête dès que vous relâchez.";
     } else {
       ctrlPanelTitle.textContent = "Compensation de gravité (Guidage manuel)";
       ctrlPanelSub.textContent = "Le bras P7 se déplace librement à la main sans à-coup.";
+    }
+
+    if (snap.ptp) {
+      const ptpQ = snap.ptp.target_q || [];
+      for (let i = 0; i < numJoints; i++) {
+        const ptpDeg = Math.round((ptpQ[i] || 0) * RAD2DEG);
+        const curDeg = Math.round((snap.state.q[i] || 0) * RAD2DEG);
+        const sl = document.getElementById(`ptp-slider-${i}`);
+        if (sl && !draggingSlider.has(`ptp_${i}`)) sl.value = ptpDeg;
+        const lbl = document.getElementById(`ptp-val-${i}`);
+        if (lbl && !draggingSlider.has(`ptp_${i}`)) lbl.textContent = `${curDeg}° → cible ${ptpDeg}°`;
+      }
+      if (!draggingSlider.has("ptp_vel")) {
+        const pv = Math.round((snap.ptp.velocity_scaling || 0.1) * 100);
+        sliderPtpVel.value = pv;
+        valPtpVel.textContent = `${pv} %`;
+      }
+      if (!draggingSlider.has("ptp_acc")) {
+        const pa = Math.round((snap.ptp.acceleration_scaling || 0.15) * 100);
+        sliderPtpAcc.value = pa;
+        valPtpAcc.textContent = `${pa} %`;
+      }
     }
 
     const c = snap.safety.active_clamps;
@@ -608,7 +681,7 @@
       "Confirmez-vous que la zone autour de l'AIRBOT P7 est dégagée et que l'arrêt d'urgence physique est à portée de main ?"
     );
     if (!okConfirm) return;
-    const res = await apiPost("/api/arm");
+    const res = await apiPost("/api/arm", { confirm: true });
     if (!res.ok) {
       alert(res.data.error || "Impossible d'activer le pilotage.");
     }
@@ -629,6 +702,49 @@
 
   document.querySelectorAll("#mode-buttons .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => apiPost("/api/mode", { mode: btn.dataset.mode }));
+  });
+
+  // PTP controls
+  sliderPtpVel.addEventListener("pointerdown", () => draggingSlider.add("ptp_vel"));
+  sliderPtpVel.addEventListener("pointerup", () => draggingSlider.delete("ptp_vel"));
+  sliderPtpVel.addEventListener("input", () => {
+    valPtpVel.textContent = `${sliderPtpVel.value} %`;
+  });
+  sliderPtpVel.addEventListener("change", () => {
+    draggingSlider.delete("ptp_vel");
+    apiPost("/api/ptp", { velocity_scaling: Number(sliderPtpVel.value) / 100, preview_only: true });
+  });
+
+  sliderPtpAcc.addEventListener("pointerdown", () => draggingSlider.add("ptp_acc"));
+  sliderPtpAcc.addEventListener("pointerup", () => draggingSlider.delete("ptp_acc"));
+  sliderPtpAcc.addEventListener("input", () => {
+    valPtpAcc.textContent = `${sliderPtpAcc.value} %`;
+  });
+  sliderPtpAcc.addEventListener("change", () => {
+    draggingSlider.delete("ptp_acc");
+    apiPost("/api/ptp", { acceleration_scaling: Number(sliderPtpAcc.value) / 100, preview_only: true });
+  });
+
+  btnPtpSync.addEventListener("click", () => {
+    ptpError.classList.add("hidden");
+    apiPost("/api/ptp", { action: "sync_current" });
+  });
+
+  btnPtpExec.addEventListener("click", async () => {
+    ptpError.classList.add("hidden");
+    const q = [];
+    for (let k = 0; k < numJoints; k++) {
+      q.push(Number(document.getElementById(`ptp-slider-${k}`).value) * DEG2RAD);
+    }
+    const { ok, data } = await apiPost("/api/ptp", {
+      q,
+      velocity_scaling: Number(sliderPtpVel.value) / 100,
+      acceleration_scaling: Number(sliderPtpAcc.value) / 100,
+    });
+    if (!ok) {
+      ptpError.textContent = data.error || "Trajectoire PTP refusée.";
+      ptpError.classList.remove("hidden");
+    }
   });
 
   gripperSlider.addEventListener("pointerdown", () => draggingSlider.add("gripper"));

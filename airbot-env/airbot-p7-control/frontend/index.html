@@ -77,14 +77,17 @@
     <div class="toolbar-group">
       <label class="group-label">Mode de contrôle</label>
       <div class="segmented" id="mode-buttons">
-        <button class="seg-btn active" data-mode="position_mit" title="Commande en position avec plafond d'effort et de vitesse">
-          Position sécurisée (Servo)
+        <button class="seg-btn active" data-mode="position_mit" title="Commande en position temps réel avec plafond d'effort et de vitesse">
+          Servo (Temps réel)
+        </button>
+        <button class="seg-btn" data-mode="ptp" title="Trajectoire planifiée Point-à-Point (Controller.planning_control)">
+          PTP (Point-à-Point)
         </button>
         <button class="seg-btn" data-mode="velocity" title="Maintenir les boutons +/- pour déplacer à vitesse plafonnée">
-          Vitesse limitée (Jog)
+          Vitesse (Jog)
         </button>
         <button class="seg-btn" data-mode="gravity_comp" title="Compense uniquement la gravité : le bras se guide à la main">
-          Compensation gravité (Libre)
+          Gravité (Libre)
         </button>
       </div>
     </div>
@@ -159,6 +162,30 @@
         </div>
 
         <div id="position-controls" class="joint-controls"></div>
+        <div id="ptp-controls" class="ptp-panel hidden">
+          <div class="ptp-sliders" id="ptp-joint-sliders"></div>
+          <div class="ptp-scaling">
+            <div class="limit-item">
+              <div class="limit-top">
+                <label for="slider-ptp-vel">Vitesse PTP</label>
+                <strong id="val-ptp-vel">10 %</strong>
+              </div>
+              <input type="range" id="slider-ptp-vel" min="5" max="50" step="5" value="10" />
+            </div>
+            <div class="limit-item">
+              <div class="limit-top">
+                <label for="slider-ptp-acc">Accélération PTP</label>
+                <strong id="val-ptp-acc">15 %</strong>
+              </div>
+              <input type="range" id="slider-ptp-acc" min="5" max="50" step="5" value="15" />
+            </div>
+          </div>
+          <div class="ptp-actions">
+            <button class="btn btn-sm btn-ghost" id="btn-ptp-sync">Copier position actuelle</button>
+            <button class="btn btn-sm btn-primary" id="btn-ptp-exec">Exécuter le mouvement PTP</button>
+          </div>
+          <div class="modal-error hidden" id="ptp-error"></div>
+        </div>
         <div id="velocity-controls" class="joint-controls hidden"></div>
         <div id="gravity-notice" class="notice-box hidden">
           <strong>Mode Compensation de gravité actif</strong>
