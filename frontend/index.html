@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AIRBOT P7 · Safe Control Interface (7-DOF)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <!-- Sticky Safety Header -->
@@ -137,6 +137,7 @@
               <span class="clamp-pill" id="clamp-vel">Velocity Clamped</span>
               <span class="clamp-pill" id="clamp-torque">Torque Clamped</span>
               <span class="clamp-pill" id="clamp-z">Z-Floor Active</span>
+              <span class="clamp-pill" id="clamp-singularity" title="Kinematic singularity avoidance active">Singularity Guard</span>
             </div>
           </div>
         </div>
@@ -406,6 +407,11 @@
             <input type="checkbox" id="chk-collision" checked />
             <span>Immediate automatic stop on over-torque / contact detection</span>
           </label>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="chk-singularity" checked />
+            <span>Avoid kinematic singularities (elbow, wrist &amp; overhead slowdown/guard)</span>
+          </label>
         </div>
       </div>
 
@@ -471,6 +477,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

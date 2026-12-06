@@ -23,8 +23,11 @@ from .drivers import (
     SimDriver,
 )
 from .kinematics import (
+    ELBOW_SINGULARITY_CRIT_RAD,
     JOINT_NAMES_FR,
     NUM_JOINTS,
+    WRIST_SINGULARITY_CRIT_RAD,
+    assess_singularity,
     forward_kinematics,
     forward_kinematics_pose,
     quat_normalize,
@@ -139,10 +142,13 @@ class RobotController:
             "torque_window": False,
             "joint_bounds": False,
             "z_floor": False,
+            "singularity": False,
         }
+        self.singularity: Dict[str, Any] = assess_singularity(state.q)
 
         self.events: Deque[SafetyEvent] = deque(maxlen=60)
         self._last_z_warn_tick = -999
+        self._last_sing_warn_tick = -999
         self._tick_count = 0
         self._running = False
         self._task: Optional[asyncio.Task] = None
@@ -253,6 +259,7 @@ class RobotController:
         """Execute a single safety-supervised control tick."""
         self._tick_count += 1
         self.state = self.driver.read_state()
+        self.singularity = assess_singularity(self.state.q)
 
         # STRICT READ-ONLY GATE: while disarmed (control_armed=False), only monitor
         # torque ratios for display — NEVER trip collision stop or send set_arm_emergency_stop(True)!
@@ -294,6 +301,7 @@ class RobotController:
                 "torque_window": False,
                 "joint_bounds": False,
                 "z_floor": False,
+                "singularity": False,
             }
         elif self.control_mode == "gravity_comp":
             self.target_q = list(self.state.q)
@@ -311,6 +319,7 @@ class RobotController:
                 "torque_window": False,
                 "joint_bounds": False,
                 "z_floor": False,
+                "singularity": False,
             }
         elif self.control_mode == "ptp":
             if self.driver.driver_type == "simulation":
@@ -325,6 +334,7 @@ class RobotController:
                     "torque_window": cmd.clamped_torque_window,
                     "joint_bounds": cmd.clamped_joint_bounds,
                     "z_floor": cmd.blocked_z_floor,
+                    "singularity": cmd.clamped_singularity,
                 }
                 if all(abs(self.state.q[i] - self.target_q[i]) < 0.01 for i in range(NUM_JOINTS)):
                     self.ptp_active = False
@@ -335,6 +345,7 @@ class RobotController:
                     "torque_window": False,
                     "joint_bounds": False,
                     "z_floor": False,
+                    "singularity": self.singularity["risk"] != "ok",
                 }
         elif self.control_mode == "cartesian":
             curr_pos, curr_quat = self._current_tcp_pose()
@@ -353,6 +364,7 @@ class RobotController:
                 self.target_tcp_quat,
                 dt,
                 enforce_z_floor=use_z_floor,
+                q_curr=self.state.q,
             )
             self._cart_cmd_pos = list(cart_cmd.position)
             self._cart_cmd_quat = list(cart_cmd.orientation)
@@ -367,6 +379,7 @@ class RobotController:
                     damping=0.04,
                     max_dq=0.20,
                     iterations=8,
+                    avoid_singularities=self.supervisor.limits.singularity_avoidance_enabled,
                 )
                 jcmd = self.supervisor.compute_safe_position_command(
                     self.state.q, self._sim_ik_q, dt, enforce_z_floor=True
@@ -380,6 +393,7 @@ class RobotController:
                     "torque_window": jcmd.clamped_torque_window,
                     "joint_bounds": cart_cmd.clamped_workspace or jcmd.clamped_joint_bounds,
                     "z_floor": cart_cmd.blocked_z_floor or jcmd.blocked_z_floor,
+                    "singularity": cart_cmd.clamped_singularity or jcmd.clamped_singularity,
                 }
             else:
                 self.driver.send_servo_cartesian(
@@ -393,12 +407,13 @@ class RobotController:
                     "torque_window": False,
                     "joint_bounds": cart_cmd.clamped_workspace,
                     "z_floor": cart_cmd.blocked_z_floor,
+                    "singularity": cart_cmd.clamped_singularity,
                 }
             if self.active_clamps["z_floor"] and (self._tick_count - self._last_z_warn_tick) > 40:
                 self._last_z_warn_tick = self._tick_count
                 self.log_event(
                     "warn",
-                    f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — descente outil bloquée.",
+                    f"Virtual floor reached (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — downward motion blocked.",
                 )
         elif self.control_mode == "velocity":
             use_fk_z_floor = self.driver.driver_type == "simulation"
@@ -414,12 +429,13 @@ class RobotController:
                 "torque_window": cmd.clamped_torque_window,
                 "joint_bounds": cmd.clamped_joint_bounds,
                 "z_floor": cmd.blocked_z_floor,
+                "singularity": cmd.clamped_singularity,
             }
             if cmd.blocked_z_floor and (self._tick_count - self._last_z_warn_tick) > 40:
                 self._last_z_warn_tick = self._tick_count
                 self.log_event(
                     "warn",
-                    f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — mouvement vers le bas bloqué.",
+                    f"Virtual floor reached (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — downward motion blocked.",
                 )
         else:
             use_fk_z_floor = self.driver.driver_type == "simulation"
@@ -434,13 +450,24 @@ class RobotController:
                 "torque_window": cmd.clamped_torque_window,
                 "joint_bounds": cmd.clamped_joint_bounds,
                 "z_floor": cmd.blocked_z_floor,
+                "singularity": cmd.clamped_singularity,
             }
             if cmd.blocked_z_floor and (self._tick_count - self._last_z_warn_tick) > 40:
                 self._last_z_warn_tick = self._tick_count
                 self.log_event(
                     "warn",
-                    f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — consigne bloquée pour protéger la table.",
+                    f"Virtual floor reached (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — target blocked to protect table.",
                 )
+
+        if (
+            self.control_armed
+            and self.active_clamps.get("singularity")
+            and self.singularity["risk"] == "critical"
+            and (self._tick_count - self._last_sing_warn_tick) > 80
+        ):
+            self._last_sing_warn_tick = self._tick_count
+            detail = "; ".join(self.singularity["reasons"]) or "singular posture"
+            self.log_event("warn", f"Singularity avoidance active: {detail} — speed reduced / motion guarded.")
 
         return self.get_snapshot()
 
@@ -713,6 +740,8 @@ class RobotController:
             lim.z_min_m = min(max(float(payload["z_min_m"]), 0.0), 0.35)
         if "collision_stop_enabled" in payload:
             lim.collision_stop_enabled = bool(payload["collision_stop_enabled"])
+        if "singularity_avoidance_enabled" in payload:
+            lim.singularity_avoidance_enabled = bool(payload["singularity_avoidance_enabled"])
         if "contact_sensitivity" in payload:
             lim.contact_sensitivity = min(max(float(payload["contact_sensitivity"]), 0.5), 2.0)
         if "max_vel" in payload and len(payload["max_vel"]) == NUM_JOINTS:
@@ -937,6 +966,10 @@ class RobotController:
                 "trip_reason": self.supervisor.trip_reason,
                 "trip_joint": self.supervisor.trip_joint,
                 "active_clamps": self.active_clamps,
+                "singularity": {
+                    **self.singularity,
+                    "avoidance_enabled": self.supervisor.limits.singularity_avoidance_enabled,
+                },
                 "limits": self.supervisor.limits.to_dict(),
             },
             "state": {
