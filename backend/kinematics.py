@@ -261,6 +261,134 @@ def _solve_6x6(a: List[List[float]], b: List[float]) -> List[float]:
     return [m[i][n] for i in range(n)]
 
 
+def _det_6x6(a: List[List[float]]) -> float:
+    """Determinant of a 6x6 matrix via Gaussian elimination with partial pivoting."""
+    n = 6
+    m = [list(a[i]) for i in range(n)]
+    det = 1.0
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[piv][col]) < 1e-15:
+            return 0.0
+        if piv != col:
+            m[col], m[piv] = m[piv], m[col]
+            det = -det
+        diag = m[col][col]
+        det *= diag
+        for r in range(col + 1, n):
+            f = m[r][col] / diag
+            for j in range(col + 1, n):
+                m[r][j] -= f * m[col][j]
+    return det
+
+
+def compute_jacobian(q: List[float], *, rot_weight: float = 0.35) -> List[List[float]]:
+    """Numerical 6x7 task Jacobian [linear_xyz; rot_weight * angular_xyz] at joint angles q."""
+    eps = 1e-4
+    _, cur_pos, cur_quat = forward_kinematics_pose(q)
+    jac = [[0.0] * NUM_JOINTS for _ in range(6)]
+    for j in range(NUM_JOINTS):
+        qp = list(q)
+        qp[j] += eps
+        _, p_p, q_p = forward_kinematics_pose(qp)
+        dp = [(p_p[i] - cur_pos[i]) / eps for i in range(3)]
+        dr = [v / eps for v in _quat_error_rotvec(cur_quat, q_p)]
+        for i in range(3):
+            jac[i][j] = dp[i]
+            jac[3 + i][j] = rot_weight * dr[i]
+    return jac
+
+
+# Keep-out and warning margins (rad / m) for AIRBOT P7 kinematic singularities
+ELBOW_SINGULARITY_WARN_RAD = 0.22     # ~12.6° around J4 = 0 (arm straight)
+ELBOW_SINGULARITY_CRIT_RAD = 0.12     # ~6.9°
+WRIST_SINGULARITY_WARN_RAD = 0.18     # ~10.3° around J6 = 0 (J5/J7 collinear)
+WRIST_SINGULARITY_CRIT_RAD = 0.08     # ~4.6°
+OVERHEAD_SINGULARITY_WARN_M = 0.15    # horizontal distance from J1 base axis
+OVERHEAD_SINGULARITY_CRIT_M = 0.10
+
+
+def assess_singularity(q: List[float]) -> dict:
+    """Assess proximity to elbow, wrist, and overhead singularities plus Jacobian manipulability."""
+    q7 = [float(q[i]) for i in range(NUM_JOINTS)]
+    points, tcp, _ = forward_kinematics_pose(q7)
+    jac = compute_jacobian(q7, rot_weight=1.0)
+    jjt = [
+        [sum(jac[r][k] * jac[c][k] for k in range(NUM_JOINTS)) for c in range(6)]
+        for r in range(6)
+    ]
+    manip = math.sqrt(max(0.0, _det_6x6(jjt)))
+
+    q4_abs = abs(q7[3])
+    q6_abs = abs(q7[5])
+    # Wrist center (p5) horizontal radius from base axis J1
+    wrist_xy = math.hypot(points[5][0], points[5][1])
+    tcp_xy = math.hypot(tcp[0], tcp[1])
+    min_xy = min(wrist_xy, tcp_xy) if points[5][2] > BASE_HEIGHT + 0.12 else 1.0
+
+    reasons: List[str] = []
+    near_elbow = q4_abs < ELBOW_SINGULARITY_WARN_RAD
+    near_wrist = q6_abs < WRIST_SINGULARITY_WARN_RAD
+    near_shoulder = min_xy < OVERHEAD_SINGULARITY_WARN_M
+
+    crit = False
+    warn = False
+
+    if q4_abs < ELBOW_SINGULARITY_CRIT_RAD:
+        crit = True
+        reasons.append(f"Elbow singularity (J4={math.degrees(q7[3]):+.1f}° near 0°)")
+    elif near_elbow:
+        warn = True
+        reasons.append(f"Approaching elbow singularity (J4={math.degrees(q7[3]):+.1f}°)")
+
+    if q6_abs < WRIST_SINGULARITY_CRIT_RAD:
+        crit = True
+        reasons.append(f"Wrist singularity (J6={math.degrees(q7[5]):+.1f}° near 0°)")
+    elif near_wrist:
+        warn = True
+        reasons.append(f"Approaching wrist singularity (J6={math.degrees(q7[5]):+.1f}°)")
+
+    if min_xy < OVERHEAD_SINGULARITY_CRIT_M:
+        crit = True
+        reasons.append(f"Overhead shoulder singularity (r={min_xy * 100:.1f} cm from base axis)")
+    elif near_shoulder:
+        warn = True
+        reasons.append(f"Approaching overhead singularity (r={min_xy * 100:.1f} cm)")
+
+    if manip < 0.004:
+        crit = True
+        if not reasons:
+            reasons.append(f"Low manipulability (w={manip:.4f})")
+    elif manip < 0.012:
+        warn = True
+        if not reasons:
+            reasons.append(f"Reduced manipulability (w={manip:.4f})")
+
+    if crit:
+        risk = "critical"
+        vel_scale = 0.35
+        damping = 0.18
+    elif warn:
+        risk = "warning"
+        vel_scale = 0.65
+        damping = 0.10
+    else:
+        risk = "ok"
+        vel_scale = 1.0
+        damping = 0.04
+
+    return {
+        "manipulability": round(manip, 5),
+        "risk": risk,
+        "velocity_scale": vel_scale,
+        "damping": damping,
+        "near_elbow": near_elbow,
+        "near_wrist": near_wrist,
+        "near_shoulder": near_shoulder,
+        "reasons": reasons,
+    }
+
+
 def solve_cartesian_ik_step(
     q_curr: List[float],
     target_pos: List[float],
@@ -271,10 +399,10 @@ def solve_cartesian_ik_step(
     damping: float = 0.05,
     max_dq: float = 0.15,
     iterations: int = 1,
+    avoid_singularities: bool = True,
 ) -> List[float]:
-    """Damped least-squares (DLS) 6-DOF IK solver for the 7-DOF simulator."""
+    """Damped least-squares (DLS) 6-DOF IK solver with adaptive damping and null-space singularity avoidance."""
     q = list(q_curr)
-    eps = 1e-4
     for _ in range(max(1, int(iterations))):
         _, cur_pos, cur_quat = forward_kinematics_pose(q)
         pos_err = [target_pos[i] - cur_pos[i] for i in range(3)]
@@ -290,25 +418,44 @@ def solve_cartesian_ik_step(
         if sum(e * e for e in err6) < 1e-8:
             break
 
-        jac = [[0.0] * NUM_JOINTS for _ in range(6)]
-        for j in range(NUM_JOINTS):
-            qp = list(q)
-            qp[j] += eps
-            _, p_p, q_p = forward_kinematics_pose(qp)
-            dp = [(p_p[i] - cur_pos[i]) / eps for i in range(3)]
-            dr = [v / eps for v in _quat_error_rotvec(cur_quat, q_p)]
-            for i in range(3):
-                jac[i][j] = dp[i]
-                jac[3 + i][j] = 0.35 * dr[i]
+        jac = compute_jacobian(q, rot_weight=0.35)
+        eff_damping = damping
+        if avoid_singularities:
+            sing = assess_singularity(q)
+            eff_damping = max(damping, float(sing["damping"]))
 
         jjt = [[0.0] * 6 for _ in range(6)]
         for r in range(6):
             for c in range(6):
                 jjt[r][c] = sum(jac[r][k] * jac[c][k] for k in range(NUM_JOINTS))
-            jjt[r][r] += damping * damping
+            jjt[r][r] += eff_damping * eff_damping
 
         y = _solve_6x6(jjt, err6)
         dq = [sum(jac[r][j] * y[r] for r in range(6)) for j in range(NUM_JOINTS)]
+
+        # 7-DOF null-space projection to steer elbow (J4) and wrist (J6) away from singularities
+        if avoid_singularities:
+            q_null = [0.0] * NUM_JOINTS
+            # Gentle centering away from hard joint limits
+            for j in range(NUM_JOINTS):
+                mid = 0.5 * (lower[j] + upper[j])
+                span = max(upper[j] - lower[j], 1e-3)
+                q_null[j] = 0.04 * (mid - q[j]) / span
+            # Push J4 (elbow) away from 0 toward bent posture (-0.9 rad)
+            if abs(q[3]) < 0.35:
+                pref_dir = -1.0 if q[3] <= 0.0 else 1.0
+                q_null[3] += pref_dir * 0.18 * (0.35 - abs(q[3]))
+            # Push J6 (wrist) away from 0
+            if abs(q[5]) < 0.25:
+                pref_dir = 1.0 if q[5] >= 0.0 else -1.0
+                q_null[5] += pref_dir * 0.15 * (0.25 - abs(q[5]))
+
+            j_qnull = [sum(jac[r][k] * q_null[k] for k in range(NUM_JOINTS)) for r in range(6)]
+            y_null = _solve_6x6(jjt, j_qnull)
+            proj_qnull = [sum(jac[r][j] * y_null[r] for r in range(6)) for j in range(NUM_JOINTS)]
+            for j in range(NUM_JOINTS):
+                dq[j] += q_null[j] - proj_qnull[j]
+
         max_step = max(abs(x) for x in dq)
         if max_step > max_dq:
             s = max_dq / max_step

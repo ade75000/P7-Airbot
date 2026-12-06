@@ -40,6 +40,7 @@
   const clampVel = document.getElementById("clamp-vel");
   const clampTorque = document.getElementById("clamp-torque");
   const clampZ = document.getElementById("clamp-z");
+  const clampSingularity = document.getElementById("clamp-singularity");
   const telemetryGrid = document.getElementById("telemetry-grid");
   const poseGrid = document.getElementById("pose-grid");
   const posControls = document.getElementById("position-controls");
@@ -90,6 +91,7 @@
   const sliderContactSens = document.getElementById("slider-contact-sens");
   const valContactSens = document.getElementById("val-contact-sens");
   const chkCollision = document.getElementById("chk-collision");
+  const chkSingularity = document.getElementById("chk-singularity");
 
   const connModal = document.getElementById("conn-modal");
   const connError = document.getElementById("conn-error");
@@ -438,6 +440,14 @@
     clampVel.classList.toggle("active", !!c.velocity);
     clampTorque.classList.toggle("active", !!c.torque_window);
     clampZ.classList.toggle("active", !!c.z_floor);
+    if (clampSingularity) {
+      const sing = snap.safety.singularity || {};
+      const singActive = !!c.singularity || sing.risk === "warning" || sing.risk === "critical";
+      clampSingularity.classList.toggle("active", singActive);
+      clampSingularity.title =
+        (sing.reasons && sing.reasons.length ? sing.reasons.join(" · ") : "Kinematic singularity avoidance active") +
+        (sing.manipulability !== undefined ? ` (w=${sing.manipulability})` : "");
+    }
 
     const [tx, ty, tz] = snap.state.tcp;
     const rpy = (snap.cartesian && snap.cartesian.rpy_deg) || [0, 0, 0];
@@ -535,6 +545,9 @@
       valContactSens.textContent = `${cs} %`;
     }
     chkCollision.checked = !!lim.collision_stop_enabled;
+    if (chkSingularity) {
+      chkSingularity.checked = lim.singularity_avoidance_enabled !== false;
+    }
 
     eventLog.innerHTML = snap.events
       .map(
@@ -902,6 +915,11 @@
   chkCollision.addEventListener("change", () => {
     apiPost("/api/limits", { collision_stop_enabled: chkCollision.checked });
   });
+  if (chkSingularity) {
+    chkSingularity.addEventListener("change", () => {
+      apiPost("/api/limits", { singularity_avoidance_enabled: chkSingularity.checked });
+    });
+  }
 
   function openModal() {
     connError.classList.add("hidden");

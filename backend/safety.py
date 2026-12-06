@@ -14,10 +14,14 @@ import math
 import time
 
 from .kinematics import (
+    ELBOW_SINGULARITY_CRIT_RAD,
     JOINT_HARD_LOWER,
     JOINT_HARD_UPPER,
     JOINT_RATED_TORQUE,
     NUM_JOINTS,
+    OVERHEAD_SINGULARITY_CRIT_M,
+    WRIST_SINGULARITY_CRIT_RAD,
+    assess_singularity,
     forward_kinematics,
     quat_normalize,
     quat_slerp_step,
@@ -110,6 +114,7 @@ class SafetyLimits:
     z_min_m: float = 0.08
     soft_margin_rad: float = 0.04
     collision_stop_enabled: bool = True
+    singularity_avoidance_enabled: bool = True
     collision_margin: float = 0.85
     contact_sensitivity: float = 1.3  # 0.5 .. 2.0 (higher = more sensitive to sudden torque spikes)
     contact_delta_torque: List[float] = field(
@@ -171,6 +176,7 @@ class SafetyLimits:
             "soft_lower": [round(x, 3) for x in self.soft_lower()],
             "soft_upper": [round(x, 3) for x in self.soft_upper()],
             "collision_stop_enabled": self.collision_stop_enabled,
+            "singularity_avoidance_enabled": self.singularity_avoidance_enabled,
             "collision_margin": self.collision_margin,
             "contact_sensitivity": self.contact_sensitivity,
             "effective_contact_delta_torque": self.effective_contact_delta_torque(),
@@ -190,6 +196,7 @@ class SafeCommand:
     clamped_torque_window: bool = False
     clamped_joint_bounds: bool = False
     blocked_z_floor: bool = False
+    clamped_singularity: bool = False
 
 
 @dataclass
@@ -200,6 +207,7 @@ class SafeCartesianCommand:
     clamped_velocity: bool = False
     clamped_workspace: bool = False
     blocked_z_floor: bool = False
+    clamped_singularity: bool = False
 
 
 class SafetySupervisor:
@@ -360,6 +368,7 @@ class SafetySupervisor:
         clamped_vel = False
         clamped_torque_win = False
         blocked_z = False
+        clamped_sing = False
 
         if not self.is_safe_to_move or dt <= 0.0:
             self._prev_v_cmd = [0.0] * NUM_JOINTS
@@ -371,6 +380,13 @@ class SafetySupervisor:
                 torque_limit=eff_torque,
             )
 
+        if self.limits.singularity_avoidance_enabled:
+            sing = assess_singularity(q_curr)
+            v_scale = float(sing["velocity_scale"])
+            if v_scale < 0.999:
+                eff_vel = [v * v_scale for v in eff_vel]
+                clamped_sing = True
+
         q_bounded = []
         for i in range(NUM_JOINTS):
             g = q_goal[i]
@@ -380,6 +396,11 @@ class SafetySupervisor:
             elif g > upper[i]:
                 g = upper[i]
                 clamped_bounds = True
+            if self.limits.singularity_avoidance_enabled and i in (3, 5):
+                margin = ELBOW_SINGULARITY_CRIT_RAD if i == 3 else WRIST_SINGULARITY_CRIT_RAD
+                g, hit = self._guard_singular_joint(q_curr[i], g, margin)
+                if hit:
+                    clamped_sing = True
             q_bounded.append(g)
 
         q_next = list(q_curr)
@@ -416,6 +437,13 @@ class SafetySupervisor:
                 clamped_torque_win = True
 
             q_next[i] = min(max(q_step, lower[i]), upper[i])
+            if self.limits.singularity_avoidance_enabled and i in (3, 5):
+                margin = ELBOW_SINGULARITY_CRIT_RAD if i == 3 else WRIST_SINGULARITY_CRIT_RAD
+                q_safe, hit = self._guard_singular_joint(q_curr[i], q_next[i], margin)
+                if hit:
+                    q_next[i] = q_safe
+                    v_next[i] = (q_next[i] - q_curr[i]) / max(dt, 1e-3)
+                    clamped_sing = True
 
         if enforce_z_floor:
             _, curr_tcp = forward_kinematics(q_curr)
@@ -436,7 +464,21 @@ class SafetySupervisor:
             clamped_torque_window=clamped_torque_win,
             clamped_joint_bounds=clamped_bounds,
             blocked_z_floor=blocked_z,
+            clamped_singularity=clamped_sing,
         )
+
+    @staticmethod
+    def _guard_singular_joint(q_curr_i: float, q_goal_i: float, margin: float) -> Tuple[float, bool]:
+        """Prevent moving deeper into or crossing a joint singularity (q=0) while always allowing escape."""
+        if abs(q_curr_i) >= margin:
+            # Outside keep-out band: do not enter (-margin, +margin) or cross 0
+            if abs(q_goal_i) < margin or (q_goal_i * q_curr_i < 0.0):
+                return math.copysign(margin, q_curr_i), True
+            return q_goal_i, False
+        # Already inside keep-out band: block moving closer to 0, allow moving away
+        if abs(q_goal_i) < abs(q_curr_i) - 1e-6:
+            return q_curr_i, True
+        return q_goal_i, False
 
     def compute_safe_velocity_command(
         self,
@@ -457,6 +499,7 @@ class SafetySupervisor:
         clamped_vel = False
         clamped_bounds = False
         blocked_z = False
+        clamped_sing = False
 
         if not self.is_safe_to_move or dt <= 0.0:
             self._prev_v_cmd = [0.0] * NUM_JOINTS
@@ -467,6 +510,13 @@ class SafetySupervisor:
                 kd=eff_kd,
                 torque_limit=eff_torque,
             )
+
+        if self.limits.singularity_avoidance_enabled:
+            sing = assess_singularity(q_curr)
+            v_scale = float(sing["velocity_scale"])
+            if v_scale < 0.999:
+                eff_vel = [v * v_scale for v in eff_vel]
+                clamped_sing = True
 
         v_next = [0.0] * NUM_JOINTS
         q_next = list(q_curr)
@@ -485,8 +535,17 @@ class SafetySupervisor:
                 v_des = 0.0
                 clamped_bounds = True
 
+            q_cand = min(max(q_curr[i] + v_des * dt, lower[i]), upper[i])
+            if self.limits.singularity_avoidance_enabled and i in (3, 5):
+                margin = ELBOW_SINGULARITY_CRIT_RAD if i == 3 else WRIST_SINGULARITY_CRIT_RAD
+                q_safe, hit = self._guard_singular_joint(q_curr[i], q_cand, margin)
+                if hit:
+                    q_cand = q_safe
+                    v_des = (q_cand - q_curr[i]) / max(dt, 1e-3)
+                    clamped_sing = True
+
             v_next[i] = v_des
-            q_next[i] = min(max(q_curr[i] + v_des * dt, lower[i]), upper[i])
+            q_next[i] = q_cand
 
         if enforce_z_floor:
             _, curr_tcp = forward_kinematics(q_curr)
@@ -506,6 +565,7 @@ class SafetySupervisor:
             clamped_velocity=clamped_vel,
             clamped_joint_bounds=clamped_bounds,
             blocked_z_floor=blocked_z,
+            clamped_singularity=clamped_sing,
         )
 
     def compute_safe_cartesian_command(
@@ -517,8 +577,9 @@ class SafetySupervisor:
         dt: float,
         *,
         enforce_z_floor: bool = True,
+        q_curr: Optional[List[float]] = None,
     ) -> SafeCartesianCommand:
-        """Rate-limited Cartesian pose step (XYZ + quaternion SLERP) with workspace & effort ceilings."""
+        """Rate-limited Cartesian pose step (XYZ + quaternion SLERP) with workspace, singularity & effort ceilings."""
         eff_torque = self.limits.effective_max_torque()
         c_pos = [float(curr_pos[i]) for i in range(3)]
         c_quat = quat_normalize(curr_quat)
@@ -537,20 +598,50 @@ class SafetySupervisor:
             min(max(float(goal_pos[2]), -0.35), 1.05),
         ]
         clamped_ws = any(abs(g_pos[i] - float(goal_pos[i])) > 1e-6 for i in range(3))
-        reach = math.sqrt(g_pos[0] ** 2 + g_pos[1] ** 2 + (g_pos[2] - 0.145) ** 2)
-        if reach > 0.90:
-            scale = 0.90 / reach
+        clamped_sing = False
+
+        max_reach = 0.78 if self.limits.singularity_avoidance_enabled else 0.90
+        curr_reach = math.sqrt(c_pos[0] ** 2 + c_pos[1] ** 2 + (c_pos[2] - 0.145) ** 2)
+        goal_reach = math.sqrt(g_pos[0] ** 2 + g_pos[1] ** 2 + (g_pos[2] - 0.145) ** 2)
+        # Prevent full-extension elbow singularity (never trap if already outside)
+        if goal_reach > max_reach and goal_reach >= curr_reach - 1e-6:
+            cap_reach = max(max_reach, curr_reach) if curr_reach > max_reach else max_reach
+            scale = cap_reach / max(goal_reach, 1e-9)
             g_pos = [
                 g_pos[0] * scale,
                 g_pos[1] * scale,
                 0.145 + (g_pos[2] - 0.145) * scale,
             ]
             clamped_ws = True
+            if self.limits.singularity_avoidance_enabled:
+                clamped_sing = True
+
+        # Prevent overhead shoulder singularity (inner cylinder around J1 base axis)
+        if self.limits.singularity_avoidance_enabled and g_pos[2] > 0.25:
+            min_r = max(OVERHEAD_SINGULARITY_CRIT_M + 0.02, 0.12)
+            curr_xy = math.hypot(c_pos[0], c_pos[1])
+            goal_xy = math.hypot(g_pos[0], g_pos[1])
+            if goal_xy < min_r and goal_xy < curr_xy - 1e-6:
+                ref_x = g_pos[0] if goal_xy > 1e-6 else (c_pos[0] if curr_xy > 1e-6 else 1.0)
+                ref_y = g_pos[1] if goal_xy > 1e-6 else (c_pos[1] if curr_xy > 1e-6 else 0.0)
+                ref_n = max(math.hypot(ref_x, ref_y), 1e-9)
+                target_r = min(min_r, curr_xy) if curr_xy < min_r else min_r
+                g_pos[0] = (ref_x / ref_n) * target_r
+                g_pos[1] = (ref_y / ref_n) * target_r
+                clamped_sing = True
+                clamped_ws = True
+
+        sing_vel_scale = 1.0
+        if self.limits.singularity_avoidance_enabled and q_curr is not None:
+            sing = assess_singularity(q_curr)
+            sing_vel_scale = float(sing["velocity_scale"])
+            if sing_vel_scale < 0.999:
+                clamped_sing = True
 
         # Linear velocity clamp
         dx = [g_pos[i] - c_pos[i] for i in range(3)]
         dist = math.sqrt(dx[0] ** 2 + dx[1] ** 2 + dx[2] ** 2)
-        max_lin_step = self.limits.effective_max_linear_vel() * dt
+        max_lin_step = self.limits.effective_max_linear_vel() * sing_vel_scale * dt
         clamped_vel = False
         if dist > max_lin_step and dist > 1e-9:
             s = max_lin_step / dist
@@ -560,7 +651,7 @@ class SafetySupervisor:
             next_pos = list(g_pos)
 
         # Angular velocity clamp via shortest-arc quaternion SLERP
-        max_ang_step = self.limits.effective_max_angular_vel() * dt
+        max_ang_step = self.limits.effective_max_angular_vel() * sing_vel_scale * dt
         next_quat, ang_clamped = quat_slerp_step(c_quat, goal_quat, max_ang_step)
         clamped_vel = clamped_vel or ang_clamped
 
@@ -576,4 +667,5 @@ class SafetySupervisor:
             clamped_velocity=clamped_vel,
             clamped_workspace=clamped_ws,
             blocked_z_floor=blocked_z,
+            clamped_singularity=clamped_sing,
         )

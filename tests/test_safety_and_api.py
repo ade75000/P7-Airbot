@@ -822,3 +822,70 @@ def test_sensitive_contact_detection_baseline_and_sensitivity_slider():
     assert snap["safety"]["collision_tripped"] is True
     assert snap["safety"]["trip_joint"] == 1
 
+
+def test_singularity_detection_and_avoidance():
+    """Kinematic singularity avoidance must guard elbow/wrist/overhead singularities without trapping escape."""
+    import math
+    from backend.kinematics import assess_singularity, forward_kinematics_pose, solve_cartesian_ik_step
+
+    # Safe bent posture -> risk ok, full speed
+    safe_q = [0.0, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0]
+    s_ok = assess_singularity(safe_q)
+    assert s_ok["risk"] == "ok"
+    assert s_ok["velocity_scale"] == 1.0
+
+    # Elbow (J4≈0) and wrist (J6≈0) singular posture -> critical risk, reduced velocity
+    sing_q = [0.0, -0.45, 0.0, -0.02, 0.0, 0.01, 0.0]
+    s_crit = assess_singularity(sing_q)
+    assert s_crit["risk"] == "critical"
+    assert s_crit["velocity_scale"] < 0.5
+    assert s_crit["near_elbow"] is True
+    assert s_crit["near_wrist"] is True
+
+    # Joint-space guard: block moving into J4/J6 singularity from safe posture, but allow escaping away from 0
+    sup = SafetySupervisor(SafetyLimits())
+    q_near = [0.0, -0.45, 0.0, -0.15, 0.0, 0.12, 0.0]
+    q_into_sing = [0.0, -0.45, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for _ in range(40):
+        cmd = sup.compute_safe_position_command(q_near, q_into_sing, 0.02, enforce_z_floor=False)
+        q_near = cmd.q_cmd
+    assert abs(q_near[3]) >= 0.119
+    assert abs(q_near[5]) >= 0.079
+    assert cmd.clamped_singularity is True
+
+    # Starting inside singularity (J4=0, J6=0): moving AWAY from 0 must be allowed (never trapped)
+    q_in = [0.0, -0.45, 0.0, 0.0, 0.0, 0.0, 0.0]
+    q_escape = [0.0, -0.45, 0.0, -0.60, 0.0, 0.30, 0.0]
+    for _ in range(80):
+        cmd = sup.compute_safe_position_command(q_in, q_escape, 0.02, enforce_z_floor=False)
+        q_in = cmd.q_cmd
+    assert q_in[3] < -0.10
+    assert q_in[5] > 0.05
+
+    # Cartesian workspace guard: prevent full-extension (> 0.78m) and overhead base-axis (< 0.12m) singularities
+    c_ext = sup.compute_safe_cartesian_command(
+        [0.45, 0.0, 0.45], [0.0, 0.0, 0.0, 1.0],
+        [0.85, 0.0, 0.60], [0.0, 0.0, 0.0, 1.0],
+        0.5, enforce_z_floor=False, q_curr=safe_q,
+    )
+    assert c_ext.clamped_singularity is True
+
+    c_overhead = sup.compute_safe_cartesian_command(
+        [0.20, 0.0, 0.55], [0.0, 0.0, 0.0, 1.0],
+        [0.01, 0.0, 0.55], [0.0, 0.0, 0.0, 1.0],
+        2.0, enforce_z_floor=False, q_curr=safe_q,
+    )
+    assert math.hypot(c_overhead.position[0], c_overhead.position[1]) >= 0.119
+    assert c_overhead.clamped_singularity is True
+
+    # 7-DOF DLS IK with null-space singularity avoidance stays bounded near singular seed
+    _, pos, quat = forward_kinematics_pose(safe_q)
+    q_ik = solve_cartesian_ik_step(
+        safe_q, [pos[0] + 0.02, pos[1], pos[2]], quat,
+        sup.limits.soft_lower(), sup.limits.soft_upper(),
+        iterations=6, avoid_singularities=True,
+    )
+    assert all(math.isfinite(x) for x in q_ik)
+    assert abs(q_ik[3]) > 0.2
+
+
