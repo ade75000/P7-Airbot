@@ -142,14 +142,14 @@
         </div>
         <div class="meter-row">
           <div class="meter-meta">
-            <span>Couple / Effort</span>
+            <span>Torque / Effort</span>
             <span id="telem-tau-${i}">0.00 / 8.00 N·m</span>
           </div>
           <div class="meter-track"><div class="meter-fill" id="meter-tau-${i}"></div></div>
         </div>
         <div class="meter-row">
           <div class="meter-meta">
-            <span>Vitesse</span>
+            <span>Velocity</span>
             <span id="telem-vel-${i}">0.0 / 17.0 °/s</span>
           </div>
           <div class="meter-track"><div class="meter-fill" id="meter-vel-${i}"></div></div>
@@ -214,7 +214,7 @@
         <div class="joint-row">
           <div class="joint-row-top">
             <span class="joint-name">${name}</span>
-            <span class="joint-val" id="ptp-val-${i}">cible ${curDeg}°</span>
+            <span class="joint-val" id="ptp-val-${i}">target ${curDeg}°</span>
           </div>
           <input type="range" id="ptp-slider-${i}" min="${minDeg}" max="${maxDeg}" step="1" value="${curDeg}" />
         </div>`;
@@ -227,7 +227,7 @@
       sl.addEventListener("pointerup", () => draggingSlider.delete(`ptp_${i}`));
       sl.addEventListener("input", () => {
         const lbl = document.getElementById(`ptp-val-${i}`);
-        if (lbl) lbl.textContent = `cible ${sl.value}°`;
+        if (lbl) lbl.textContent = `target ${sl.value}°`;
       });
       sl.addEventListener("change", () => {
         draggingSlider.delete(`ptp_${i}`);
@@ -286,7 +286,7 @@
     connLabel.textContent = snap.connection.endpoint;
     const svc = snap.service || {};
     const snPart = svc.arm_sn ? ` · SN ${svc.arm_sn}` : "";
-    serviceSubtitle.textContent = `FSM: ${svc.fsm_state || "IDLE"} · Contrôleur: ${svc.controller_state || "idle"}${snPart}`;
+    serviceSubtitle.textContent = `FSM: ${svc.fsm_state || "IDLE"} · Controller: ${svc.controller_state || "idle"}${snPart}`;
 
     btnObstacle.classList.toggle("hidden", snap.connection.driver !== "simulation");
 
@@ -300,25 +300,25 @@
     const isStuck = !armed && fsmUpper !== "IDLE" && fsmUpper !== "UNKNOWN";
     stuckBanner.classList.toggle("hidden", !isStuck);
     if (isStuck) {
-      stuckReason.textContent = `État actuel du P7 : FSM=${svc.fsm_state} · Contrôleur=${svc.controller_state || "inconnu"}. Cliquez sur « Débloquer → IDLE » pour tenter un retour IDLE sans mouvement.`;
+      stuckReason.textContent = `Current P7 state: FSM=${svc.fsm_state} · Controller=${svc.controller_state || "unknown"}. Click "Recover → IDLE" to switch back to IDLE with no motion.`;
     }
 
     // Safety status pill
     if (!safe) {
       safetyBadge.className = "safety-badge danger";
-      safetyText.textContent = snap.safety.estop_active ? "ARRÊT D'URGENCE" : "ARRÊT SURCOUPLE";
+      safetyText.textContent = snap.safety.estop_active ? "EMERGENCY STOP" : "OVER-TORQUE STOP";
     } else if (!armed) {
       safetyBadge.className = "safety-badge readonly";
-      safetyText.textContent = "LECTURE SEULE (IDLE)";
+      safetyText.textContent = "READ-ONLY (IDLE)";
     } else {
       safetyBadge.className = "safety-badge ok";
-      safetyText.textContent = "PILOTAGE SÉCURISÉ";
+      safetyText.textContent = "SAFE CONTROL ACTIVE";
     }
 
     btnReset.classList.toggle("hidden", safe);
     faultBanner.classList.toggle("hidden", safe);
     if (!safe) {
-      faultReason.textContent = snap.safety.trip_reason || "Arrêt de sécurité déclenché.";
+      faultReason.textContent = snap.safety.trip_reason || "Safety stop triggered.";
     }
 
     // Lock motion widgets when in read-only or fault state
@@ -355,25 +355,25 @@
     velControls.classList.toggle("hidden", snap.mode !== "velocity");
     gravNotice.classList.toggle("hidden", snap.mode !== "gravity_comp");
     if (snap.mode === "position_mit") {
-      ctrlPanelTitle.textContent = "Pilotage articulaire (Servo temps réel)";
+      ctrlPanelTitle.textContent = "Joint Control (Real-time Servo)";
       ctrlPanelSub.textContent = armed
-        ? "Déplacez les curseurs : la vitesse et le couple restent plafonnés."
-        : "Lecture seule : activez le pilotage pour déplacer le bras.";
+        ? "Move sliders: velocity and torque remain capped."
+        : "Read-only: enable control to move the arm.";
     } else if (snap.mode === "cartesian") {
-      ctrlPanelTitle.textContent = "Asservissement de l'outil (XYZ + Rotations)";
+      ctrlPanelTitle.textContent = "Tool Pose Control (XYZ + Rotations)";
       ctrlPanelSub.textContent = armed
-        ? "Déplacez l'outil en X, Y, Z et Roulis/Tangage/Lacet : vitesse et couple restent plafonnés."
-        : "Lecture seule : activez le pilotage pour commander la pose de l'outil.";
+        ? "Move the tool in X, Y, Z and Roll/Pitch/Yaw: velocity and torque remain capped."
+        : "Read-only: enable control to command the tool pose.";
     } else if (snap.mode === "ptp") {
-      ctrlPanelTitle.textContent = "Pilotage PTP (Point-à-Point planifié)";
+      ctrlPanelTitle.textContent = "PTP Control (Planned Point-to-Point)";
       ctrlPanelSub.textContent =
-        "Réglez les angles cibles (cercle bleu en 3D), puis cliquez sur « Exécuter le mouvement PTP ».";
+        "Set target joint angles (blue circle in 3D), then click \"Execute PTP Move\".";
     } else if (snap.mode === "velocity") {
-      ctrlPanelTitle.textContent = "Pilotage en vitesse limitée (Jog homme-mort)";
-      ctrlPanelSub.textContent = "Maintenez − ou + : le bras s'arrête dès que vous relâchez.";
+      ctrlPanelTitle.textContent = "Velocity Control (Dead-Man Jog)";
+      ctrlPanelSub.textContent = "Hold − or +: the arm stops as soon as you release.";
     } else {
-      ctrlPanelTitle.textContent = "Compensation de gravité (Guidage manuel)";
-      ctrlPanelSub.textContent = "Le bras P7 se déplace librement à la main sans à-coup.";
+      ctrlPanelTitle.textContent = "Gravity Compensation (Hand Guiding)";
+      ctrlPanelSub.textContent = "The P7 arm moves freely by hand without jerks.";
     }
 
     if (snap.cartesian) {
@@ -406,7 +406,7 @@
       if (cartSpeedReadout) {
         const linCm = ((snap.cartesian.max_linear_vel_m_s || 0.06) * 100).toFixed(1);
         const angDeg = (snap.cartesian.max_angular_vel_deg_s || 12.6).toFixed(1);
-        cartSpeedReadout.textContent = `Vitesse outil ≤ ${linCm} cm/s · Rotation ≤ ${angDeg} °/s`;
+        cartSpeedReadout.textContent = `Tool speed ≤ ${linCm} cm/s · Rotation ≤ ${angDeg} °/s`;
       }
     }
 
@@ -418,7 +418,7 @@
         const sl = document.getElementById(`ptp-slider-${i}`);
         if (sl && !draggingSlider.has(`ptp_${i}`)) sl.value = ptpDeg;
         const lbl = document.getElementById(`ptp-val-${i}`);
-        if (lbl && !draggingSlider.has(`ptp_${i}`)) lbl.textContent = `${curDeg}° → cible ${ptpDeg}°`;
+        if (lbl && !draggingSlider.has(`ptp_${i}`)) lbl.textContent = `${curDeg}° → target ${ptpDeg}°`;
       }
       if (!draggingSlider.has("ptp_vel")) {
         const pv = Math.round((snap.ptp.velocity_scaling || 0.1) * 100);
@@ -470,7 +470,7 @@
       const curDeg = Math.round((snap.state.q[i] || 0) * RAD2DEG);
       const tgtDeg = Math.round((snap.state.target_q[i] || 0) * RAD2DEG);
       const posVal = document.getElementById(`pos-val-${i}`);
-      if (posVal) posVal.textContent = `${curDeg}° (cible ${tgtDeg}°)`;
+      if (posVal) posVal.textContent = `${curDeg}° (target ${tgtDeg}°)`;
       const sl = document.getElementById(`pos-slider-${i}`);
       if (sl && !draggingSlider.has(i)) sl.value = tgtDeg;
 
@@ -485,8 +485,8 @@
     gripperVal.textContent = `${mm} mm (${Math.round((snap.state.gripper || 0) * 100)} %)`;
 
     const eefMode = (snap.state.eef_mode || "idle").toUpperCase();
-    const eefName = (snap.service && snap.service.eef_type) || "Pince";
-    eefBadge.textContent = snap.state.eef_detected ? `${eefName} · ${eefMode}` : "Aucune pince détectée";
+    const eefName = (snap.service && snap.service.eef_type) || "Gripper";
+    eefBadge.textContent = snap.state.eef_detected ? `${eefName} · ${eefMode}` : "No gripper detected";
     eefBadge.classList.toggle("active", snap.state.eef_detected && eefMode !== "IDLE");
 
     const gLim = snap.state.gripper_limits || { max_speed_mms: 50, max_effort: 3.0 };
@@ -495,8 +495,8 @@
     gripEffReadout.textContent = `${gEff.toFixed(2)} / ${gLim.max_effort.toFixed(1)}`;
     meterGripEff.style.width = `${gEffPct}%`;
     meterGripEff.className = `meter-fill ${gEffPct >= 90 ? "danger" : gEffPct >= 65 ? "warn" : ""}`;
-    gripVelReadout.textContent = `Vitesse : ${(snap.state.gripper_vel_mms || 0).toFixed(1)} mm/s`;
-    gripTempReadout.textContent = `Temp. : ${(snap.state.gripper_temp || 0).toFixed(0)}°C`;
+    gripVelReadout.textContent = `Speed: ${(snap.state.gripper_vel_mms || 0).toFixed(1)} mm/s`;
+    gripTempReadout.textContent = `Temp: ${(snap.state.gripper_temp || 0).toFixed(0)}°C`;
 
     if (!draggingSlider.has("grip_speed")) {
       sliderGripSpeed.value = Math.round(gLim.max_speed_mms);
@@ -741,13 +741,13 @@
   async function requestArm(evt) {
     if (!evt || evt.isTrusted !== true) return;
     const okConfirm = window.confirm(
-      "Confirmez-vous que la zone autour de l'AIRBOT P7 est dégagée et que l'arrêt d'urgence physique est à portée de main ?"
+      "Confirm that the workspace around the AIRBOT P7 is clear and the physical emergency stop is within reach?"
     );
     if (!okConfirm) return;
     const armToken = latest && latest.arm_token ? latest.arm_token : "";
     const res = await apiPost("/api/arm", { confirm: true, arm_token: armToken });
     if (!res.ok) {
-      alert(res.data.error || "Impossible d'activer le pilotage.");
+      alert(res.data.error || "Unable to enable control.");
     }
   }
   btnArm.addEventListener("click", requestArm);
@@ -755,7 +755,7 @@
 
   async function requestResetIdle() {
     const okConfirm = window.confirm(
-      "Lancer un Reset / Retour IDLE (efface les erreurs moteur et repasse le contrôleur en IDLE, aucun ordre de mouvement) ?"
+      "Run Reset / Return to IDLE (clears motor faults and switches controller to IDLE with no motion commands)?"
     );
     if (!okConfirm) return;
     btnResetIdle.disabled = true;
@@ -765,7 +765,7 @@
       const msg =
         (res.data && res.data.result && res.data.result.message) ||
         (res.data && res.data.error) ||
-        (res.ok ? "Bras remis en IDLE." : "Reset IDLE incomplet.");
+        (res.ok ? "Arm returned to IDLE." : "Reset IDLE incomplete.");
       if (!res.ok) {
         alert(msg);
       }
@@ -780,7 +780,7 @@
   window.addEventListener("keydown", (e) => {
     if (e.code === "Space" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {
       e.preventDefault();
-      apiPost("/api/estop", { reason: "ARRÊT D'URGENCE (touche Espace)" });
+      apiPost("/api/estop", { reason: "EMERGENCY STOP (Spacebar)" });
     }
   });
 
@@ -830,7 +830,7 @@
       acceleration_scaling: Number(sliderPtpAcc.value) / 100,
     });
     if (!ok) {
-      ptpError.textContent = data.error || "Trajectoire PTP refusée.";
+      ptpError.textContent = data.error || "PTP trajectory rejected.";
       ptpError.classList.remove("hidden");
     }
   });
@@ -927,7 +927,7 @@
     }
     const { ok, data } = await apiPost("/api/connect", payload);
     if (!ok) {
-      connError.textContent = data.error || "Impossible de se connecter.";
+      connError.textContent = data.error || "Unable to connect.";
       connError.classList.remove("hidden");
     } else {
       closeModal();
@@ -938,7 +938,7 @@
     cartError.classList.add("hidden");
     const { ok, data } = await apiPost("/api/cartesian", { action: "sync_current" });
     if (!ok) {
-      cartError.textContent = data.error || "Synchronisation impossible.";
+      cartError.textContent = data.error || "Unable to sync pose.";
       cartError.classList.remove("hidden");
     }
   });
@@ -960,7 +960,7 @@
       rpy_deg: rpyDeg,
     });
     if (!ok) {
-      cartError.textContent = data.error || "Commande cartésienne refusée.";
+      cartError.textContent = data.error || "Cartesian command rejected.";
       cartError.classList.remove("hidden");
     }
   });
@@ -976,7 +976,7 @@
       delta[isPos ? `${axis}_mm` : `${axis}_deg`] = sign * step;
       const { ok, data } = await apiPost("/api/cartesian", { delta });
       if (!ok) {
-        cartError.textContent = data.error || "Commande cartésienne refusée.";
+        cartError.textContent = data.error || "Cartesian command rejected.";
         cartError.classList.remove("hidden");
       }
     });

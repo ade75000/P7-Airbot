@@ -148,23 +148,23 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         print(f"[P7-UI] POST /api/arm reçu | {source_info}", flush=True)
 
         if body.get("confirm") is not True:
-            msg = "Confirmation explicite requise (`{\"confirm\": true}`) pour activer le pilotage."
-            LOGGER.warning("[P7-UI] POST /api/arm REFUSÉ (confirm manquant) | %s", source_info)
+            msg = "Explicit confirmation required (`{\"confirm\": true}`) to enable control."
+            LOGGER.warning("[P7-UI] POST /api/arm REJECTED (missing confirm) | %s", source_info)
             ctrl.log_event("warn", msg)
             return JSONResponse({"ok": False, "error": msg}, status_code=400)
         if body.get("arm_token") != ctrl.arm_token:
             msg = (
-                "Jeton d'armement invalide ou expiré (rechargez la page avant d'activer le pilotage)."
+                "Invalid or expired arming token (reload the page before enabling control)."
             )
-            LOGGER.warning("[P7-UI] POST /api/arm REFUSÉ (arm_token invalide) | %s", source_info)
+            LOGGER.warning("[P7-UI] POST /api/arm REJECTED (invalid arm_token) | %s", source_info)
             ctrl.log_event("warn", msg)
             return JSONResponse({"ok": False, "error": msg}, status_code=400)
         try:
             ctrl.arm_control(source=source_info)
             return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
         except Exception as exc:
-            LOGGER.warning("[P7-UI] POST /api/arm ÉCHEC : %r | %s", exc, source_info)
-            ctrl.log_event("warn", f"Activation pilotage refusée : {exc}")
+            LOGGER.warning("[P7-UI] POST /api/arm FAILED: %r | %s", exc, source_info)
+            ctrl.log_event("warn", f"Enable control rejected: {exc}")
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     async def post_disarm(_: Request) -> JSONResponse:

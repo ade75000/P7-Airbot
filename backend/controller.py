@@ -37,33 +37,33 @@ from .safety import SAFETY_PROFILES, SafetyLimits, SafetySupervisor
 
 SAFE_POSES: Dict[str, Dict[str, Any]] = {
     "accueil": {
-        "name": "Accueil (Prêt)",
-        "description": "Position haute et dégagée au-dessus de la table",
+        "name": "Home (Ready)",
+        "description": "High, clear position above the table",
         "q": [0.0, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0],
     },
     "repos": {
-        "name": "Zéro doux",
-        "description": "Position articulaire neutre proche du zéro",
+        "name": "Soft Zero",
+        "description": "Neutral joint posture near zero",
         "q": [0.0, -0.15, 0.0, -0.35, 0.0, 0.10, 0.0],
     },
     "observation": {
         "name": "Observation",
-        "description": "Bras légèrement avancé vers la zone de travail",
+        "description": "Arm slightly extended toward the workspace",
         "q": [0.0, -0.75, 0.0, -1.35, 0.0, 0.45, 0.0],
     },
     "gauche": {
-        "name": "Zone Gauche",
-        "description": "Rotation douce vers la gauche (+30°)",
+        "name": "Left Zone",
+        "description": "Gentle rotation to the left (+30°)",
         "q": [0.52, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0],
     },
     "droite": {
-        "name": "Zone Droite",
-        "description": "Rotation douce vers la droite (-30°)",
+        "name": "Right Zone",
+        "description": "Gentle rotation to the right (-30°)",
         "q": [-0.52, -0.45, 0.0, -0.95, 0.0, 0.35, 0.0],
     },
     "replie": {
-        "name": "Replié (Rangement)",
-        "description": "Encombrement minimal pour laisser passer les personnes",
+        "name": "Folded (Stowed)",
+        "description": "Compact posture to keep the area clear",
         "q": [0.0, -1.25, 0.0, -1.95, 0.0, -0.35, 0.0],
     },
 }
@@ -104,7 +104,7 @@ class RobotController:
 
         self.control_mode: str = "position_mit"  # position_mit | velocity | gravity_comp
         default_ep = (
-            "Simulateur physique local 7 axes (P7)"
+            "Local 7-DOF Physics Simulator (P7)"
             if self.driver.driver_type == "simulation"
             else f"AIRBOT P7 ({self.driver.driver_type})"
         )
@@ -151,13 +151,13 @@ class RobotController:
         if self.driver.driver_type == "simulation":
             self.log_event(
                 "info",
-                "Interface AIRBOT P7 prête en mode Simulation 7 axes (profil « Débutant · Ultra-doux »).",
+                "AIRBOT P7 interface ready in 7-DOF Simulation mode (profile \"Beginner · Ultra-Soft\").",
             )
         else:
             self.log_event(
                 "info",
-                f"Connecté en LECTURE SEULE à {self.connection_info['endpoint']} "
-                f"(FSM={state.fsm_state}, contrôleur={state.controller_state}). Aucun mouvement actif.",
+                f"Connected READ-ONLY to {self.connection_info['endpoint']} "
+                f"(FSM={state.fsm_state}, controller={state.controller_state}). No active motion.",
             )
 
     def log_event(self, level: str, message: str) -> None:
@@ -191,7 +191,7 @@ class RobotController:
         LOGGER.warning(msg)
         print(msg, flush=True)
         if not self.supervisor.is_safe_to_move:
-            raise RuntimeError("Réarmez d'abord la sécurité avant d'activer le pilotage.")
+            raise RuntimeError("Rearm safety first before enabling control.")
         if self.control_armed:
             return
         # Sync target to current position BEFORE acquiring control so there is zero jump
@@ -206,7 +206,7 @@ class RobotController:
         self.control_mode = "position_mit"
         self.log_event(
             "warn",
-            "Pilotage ACTIVÉ (bail de contrôle acquis, vitesse et couple plafonnés). Gardez l'arrêt d'urgence à portée.",
+            "Control ENABLED (control lease acquired, velocity and torque capped). Keep the physical emergency stop within reach.",
         )
 
     def disarm_control(self) -> None:
@@ -221,7 +221,7 @@ class RobotController:
         self._sync_cartesian_target()
         self.log_event(
             "info",
-            "Contrôle relâché : retour en mode Lecture seule (IDLE · aucun mouvement).",
+            "Control released: returned to Read-Only mode (IDLE · no motion).",
         )
 
     def _current_tcp_pose(self) -> Tuple[List[float], List[float]]:
@@ -521,28 +521,28 @@ class RobotController:
         action = payload.get("action")
         if action == "idle":
             self.driver.set_gripper_idle()
-            self.log_event("info", "Pince relâchée en mode IDLE (aucune force de serrage active).")
+            self.log_event("info", "Gripper released to IDLE mode (no clamping force active).")
             return
         if action == "clear_error":
             self.driver.clear_gripper_error()
-            self.log_event("info", "Demande d'effacement des erreurs moteur de la pince envoyée.")
+            self.log_event("info", "Gripper motor error clear command sent.")
             return
         if action == "open":
             self.set_gripper(1.0)
             self.log_event(
                 "info",
-                f"Ouverture pince (70 mm · vitesse ≤ {self.gripper_max_speed_mms:.0f} mm/s · effort ≤ {self.gripper_max_effort:.1f}).",
+                f"Opening gripper (70 mm · speed ≤ {self.gripper_max_speed_mms:.0f} mm/s · effort ≤ {self.gripper_max_effort:.1f}).",
             )
             return
         if action == "half":
             self.set_gripper(0.5)
-            self.log_event("info", "Pince réglée à mi-ouverture (35 mm).")
+            self.log_event("info", "Gripper set to half-open (35 mm).")
             return
         if action == "close":
             self.set_gripper(0.0)
             self.log_event(
                 "info",
-                f"Fermeture douce pince (0 mm · vitesse ≤ {self.gripper_max_speed_mms:.0f} mm/s · effort ≤ {self.gripper_max_effort:.1f}).",
+                f"Soft-closing gripper (0 mm · speed ≤ {self.gripper_max_speed_mms:.0f} mm/s · effort ≤ {self.gripper_max_effort:.1f}).",
             )
             return
 
@@ -554,23 +554,23 @@ class RobotController:
         elif "speed_mms" in payload or "effort_limit" in payload:
             self.log_event(
                 "info",
-                f"Limites pince : vitesse ≤ {self.gripper_max_speed_mms:.0f} mm/s, effort ≤ {self.gripper_max_effort:.1f}.",
+                f"Gripper limits updated: speed ≤ {self.gripper_max_speed_mms:.0f} mm/s, effort ≤ {self.gripper_max_effort:.1f}.",
             )
 
     def apply_pose(self, pose_id: str) -> None:
         if pose_id not in SAFE_POSES:
-            raise ValueError(f"Position inconnue: {pose_id}")
+            raise ValueError(f"Unknown pose: {pose_id}")
         pose = SAFE_POSES[pose_id]
         if self.control_mode == "ptp":
             self.ptp_target_q = list(pose["q"])
             self.log_event(
                 "info",
-                f"Cible PTP préparée : « {pose['name']} ». Cliquez sur « Exécuter le mouvement PTP » pour lancer.",
+                f"PTP target staged: \"{pose['name']}\". Click \"Execute PTP Move\" to run.",
             )
             return
         self._ensure_armed()
         self.set_target_joint_q(list(pose["q"]))
-        self.log_event("info", f"Déplacement doux vers la position « {pose['name']} ».")
+        self.log_event("info", f"Smooth move to pose \"{pose['name']}\".")
 
     def handle_ptp_command(self, payload: Dict[str, Any]) -> None:
         """Stage or execute a planned PTP trajectory with speed, acceleration, effort, and Z-floor safety."""
@@ -590,7 +590,7 @@ class RobotController:
             raw_q = [float(x) for x in payload["q"]]
         elif payload.get("action") == "sync_current":
             self.ptp_target_q = list(self.state.q)
-            self.log_event("info", "Cible PTP synchronisée sur la position actuelle du bras.")
+            self.log_event("info", "PTP target synced to current arm position.")
             return
         else:
             raw_q = list(self.ptp_target_q)
@@ -611,7 +611,7 @@ class RobotController:
             _, tcp = forward_kinematics(q_clamped)
             if tcp[2] < self.supervisor.limits.z_min_m:
                 raise RuntimeError(
-                    f"Cible PTP refusée : hauteur outil ({tcp[2] * 100:.1f} cm) sous le plancher virtuel "
+                    f"PTP target rejected: tool height ({tcp[2] * 100:.1f} cm) below virtual floor "
                     f"({self.supervisor.limits.z_min_m * 100:.0f} cm)."
                 )
 
@@ -629,15 +629,15 @@ class RobotController:
         self.ptp_active = True
         self.log_event(
             "info",
-            f"Trajectoire PTP lancée (vitesse {int(self.ptp_vel_scale * 100)} %, "
-            f"accélération {int(self.ptp_acc_scale * 100)} %, couple plafonné).",
+            f"PTP trajectory started (velocity {int(self.ptp_vel_scale * 100)}%, "
+            f"acceleration {int(self.ptp_acc_scale * 100)}%, torque capped).",
         )
 
     def handle_cartesian_command(self, payload: Dict[str, Any]) -> None:
         """Set or jog the Cartesian tool target (XYZ in meters + RPY in rad/deg or quaternion XYZW)."""
         if payload.get("action") == "sync_current":
             self._sync_cartesian_target()
-            self.log_event("info", "Cible cartésienne synchronisée sur la pose actuelle de l'outil.")
+            self.log_event("info", "Cartesian target synced to current tool pose.")
             return
 
         self._ensure_armed()
@@ -698,7 +698,7 @@ class RobotController:
             self.ptp_vel_scale, self.ptp_acc_scale = ptp_presets[profile_id]
         if self.control_armed:
             self.driver.apply_speed_limits(self.supervisor.limits.effective_max_vel())
-        self.log_event("info", f"Profil de sécurité appliqué : {profile.name}.")
+        self.log_event("info", f"Safety profile applied: {profile.name}.")
 
     def update_limits(self, payload: Dict[str, Any]) -> None:
         lim = self.supervisor.limits
@@ -720,12 +720,12 @@ class RobotController:
             self.driver.apply_speed_limits(lim.effective_max_vel())
         self.log_event(
             "info",
-            f"Limites ajustées : vitesse {int(lim.speed_scale * 100)} %, couple {int(lim.torque_scale * 100)} %, rigidité {int(lim.stiffness_scale * 100)} %.",
+            f"Limits updated: velocity {int(lim.speed_scale * 100)}%, torque {int(lim.torque_scale * 100)}%, stiffness {int(lim.stiffness_scale * 100)}%.",
         )
 
     def set_mode(self, mode: str) -> None:
         if mode not in ("position_mit", "cartesian", "ptp", "velocity", "gravity_comp"):
-            raise ValueError(f"Mode inconnu: {mode}")
+            raise ValueError(f"Unknown mode: {mode}")
         self._ensure_armed()
         if mode == self.control_mode:
             return
@@ -740,7 +740,7 @@ class RobotController:
             self.target_v = [0.0] * NUM_JOINTS
             self.log_event(
                 "info",
-                "Mode Compensation de gravité activé : vous pouvez guider le bras P7 à la main.",
+                "Gravity Compensation mode active: you can guide the P7 arm freely by hand.",
             )
         elif mode == "ptp":
             self.driver.enter_ptp_mode()
@@ -750,7 +750,7 @@ class RobotController:
             self.ptp_active = False
             self.log_event(
                 "info",
-                "Mode PTP (Point-à-Point planifié) activé : préparez la cible puis cliquez sur « Exécuter PTP ».",
+                "PTP (Planned Point-to-Point) mode active: stage the target then click \"Execute PTP Move\".",
             )
         elif mode == "cartesian":
             self.target_q = list(self.state.q)
@@ -758,18 +758,18 @@ class RobotController:
             self._sync_cartesian_target()
             self.log_event(
                 "info",
-                "Mode Asservissement outil (XYZ + Rotations) activé : vitesse linéaire/angulaire et couple plafonnés.",
+                "Tool Pose Control (XYZ + Rotations) active: linear/angular speed and torque capped.",
             )
         else:
             self.target_q = list(self.state.q)
             self.target_v = [0.0] * NUM_JOINTS
-            label = "Position sécurisée (Servo/Effort)" if mode == "position_mit" else "Vitesse limitée"
-            self.log_event("info", f"Mode de contrôle : {label}.")
+            label = "Safe Position (Servo/Effort)" if mode == "position_mit" else "Capped Velocity (Jog)"
+            self.log_event("info", f"Control mode: {label}.")
         self.control_mode = mode
 
     def trigger_estop(self, reason: Optional[str] = None) -> None:
         self._estop_seq = getattr(self, "_estop_seq", 0) + 1
-        msg = reason or "ARRÊT D'URGENCE déclenché — moteurs freinés."
+        msg = reason or "EMERGENCY STOP triggered — motors braked."
         self.supervisor.trigger_estop(msg)
         self.driver.emergency_stop()
         self.control_armed = False
@@ -788,7 +788,7 @@ class RobotController:
         self.control_armed = False
         self.log_event(
             "info",
-            "Arrêt d'urgence levé : le bras reste verrouillé (Lecture seule). Cliquez sur « Activer le pilotage » pour reprendre.",
+            "Emergency stop cleared: arm remains locked (Read-Only). Click \"Enable Control\" to resume.",
         )
 
     def reset_to_idle(self, preempt_source: str = "teleoperation") -> Dict[str, Any]:
@@ -825,14 +825,14 @@ class RobotController:
 
     def inject_obstacle(self, joint_index: int = 1, torque_nm: Optional[float] = None) -> None:
         if self.driver.driver_type != "simulation":
-            raise RuntimeError("La simulation d'obstacle n'est disponible qu'en mode Simulation.")
+            raise RuntimeError("Obstacle simulation is only available in Simulation mode.")
         eff_t = self.supervisor.limits.effective_max_torque()
         idx = min(max(int(joint_index), 0), NUM_JOINTS - 1)
         tau = float(torque_nm) if torque_nm is not None else round(eff_t[idx] * 1.25, 2)
         self.driver.inject_obstacle(idx, tau)
         self.log_event(
             "warn",
-            f"Test contact simulé sur J{idx + 1} ({tau:.2f} N·m) — vérification de l'arrêt surcouple...",
+            f"Simulated contact test on J{idx + 1} ({tau:.2f} N·m) — verifying over-torque stop...",
         )
 
     def switch_driver(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -842,7 +842,7 @@ class RobotController:
 
         if kind == "simulation":
             new_driver = SimDriver()
-            endpoint = "Simulateur physique local 7 axes (P7)"
+            endpoint = "Local 7-DOF Physics Simulator (P7)"
         elif kind in ("p7_grpc", "grpc"):
             host = str(payload.get("host", "192.168.25.201")).strip() or "192.168.25.201"
             port = int(payload.get("port", 50071))
@@ -879,8 +879,8 @@ class RobotController:
         }
         self.log_event(
             "info",
-            f"Connecté en LECTURE SEULE à {endpoint} (FSM={self.state.fsm_state}, "
-            f"contrôleur={self.state.controller_state}). Aucun mouvement envoyé.",
+            f"Connected READ-ONLY to {endpoint} (FSM={self.state.fsm_state}, "
+            f"controller={self.state.controller_state}). No motion sent.",
         )
         return self.connection_info
 

@@ -44,8 +44,8 @@ class SafetyProfile:
 SAFETY_PROFILES: Dict[str, SafetyProfile] = {
     "debutant": SafetyProfile(
         id="debutant",
-        name="Débutant · Ultra-doux",
-        description="Vitesse très lente (≤ 20°/s) et couple très faible : le bras s'arrête au moindre contact.",
+        name="Beginner · Ultra-Soft",
+        description="Very low speed (≤ 20°/s) and low torque ceiling: the arm stops on light contact.",
         max_vel=[0.30, 0.30, 0.30, 0.35, 0.40, 0.40, 0.45],
         max_acc=[0.50, 0.50, 0.50, 0.60, 0.80, 0.80, 0.90],
         max_torque=[14.0, 18.0, 12.0, 10.0, 4.0, 4.0, 3.0],
@@ -59,8 +59,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
     ),
     "collaboratif": SafetyProfile(
         id="collaboratif",
-        name="Collaboratif · Humains proches",
-        description="Adapté au travail près de personnes et de matériel fragile (effort et vitesse maîtrisés).",
+        name="Collaborative · Near People",
+        description="Suited for working near people and fragile equipment (bounded effort and speed).",
         max_vel=[0.60, 0.60, 0.65, 0.70, 0.85, 0.85, 0.95],
         max_acc=[1.00, 1.00, 1.10, 1.20, 1.60, 1.60, 1.80],
         max_torque=[18.0, 24.0, 16.0, 14.0, 5.5, 5.5, 4.0],
@@ -74,8 +74,8 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
     ),
     "atelier": SafetyProfile(
         id="atelier",
-        name="Standard Atelier",
-        description="Vitesse et couple modérés pour zone dégagée, toujours plafonnés en sécurité.",
+        name="Workshop Standard",
+        description="Moderate speed and torque for a clear workspace, always safety-clamped.",
         max_vel=[1.05, 1.05, 1.15, 1.20, 1.40, 1.40, 1.60],
         max_acc=[1.80, 1.80, 2.00, 2.10, 2.60, 2.60, 2.80],
         max_torque=[24.0, 24.0, 16.0, 16.0, 6.5, 6.5, 5.5],
@@ -221,7 +221,7 @@ class SafetySupervisor:
         if self.watchdog_tripped:
             self.watchdog_tripped = False
 
-    def trigger_estop(self, reason: str = "Arrêt d'urgence déclenché par l'opérateur") -> None:
+    def trigger_estop(self, reason: str = "Emergency stop triggered by operator") -> None:
         self.estop_active = True
         self.trip_reason = reason
         self._prev_v_cmd = [0.0] * NUM_JOINTS
@@ -268,9 +268,9 @@ class SafetySupervisor:
                 self.collision_tripped = True
                 self.trip_joint = i
                 self.trip_reason = (
-                    f"Surcouple détecté sur J{i + 1} "
-                    f"({abs(measured_torque[i]):.2f} N·m > limite {eff_max_t[i]:.2f} N·m) "
-                    "— arrêt de sécurité"
+                    f"Over-torque detected on J{i + 1} "
+                    f"({abs(measured_torque[i]):.2f} N·m > limit {eff_max_t[i]:.2f} N·m) "
+                    "— safety stop"
                 )
                 self._prev_v_cmd = [0.0] * NUM_JOINTS
                 return True, self.trip_reason, ratios

@@ -29,13 +29,13 @@ SDK_MIN_PHYS_SPEED = 0.17507044 * math.pi + 0.01  # ~0.56 rad/s
 SDK_MAX_PHYS_SPEED = 2.5 * math.pi - 0.01         # ~7.84 rad/s
 
 JOINT_NAMES_FR = [
-    "J1 · Base (rotation)",
-    "J2 · Épaule (inclinaison)",
-    "J3 · Bras supérieur (roulis)",
-    "J4 · Coude (flexion)",
-    "J5 · Avant-bras (roulis)",
-    "J6 · Poignet (tangage)",
-    "J7 · Bride / Outil (rotation)",
+    "J1 · Base (Yaw)",
+    "J2 · Shoulder (Pitch)",
+    "J3 · Upper Arm (Roll)",
+    "J4 · Elbow (Pitch)",
+    "J5 · Forearm (Roll)",
+    "J6 · Wrist (Pitch)",
+    "J7 · Flange / Tool (Roll)",
 ]
 
 
