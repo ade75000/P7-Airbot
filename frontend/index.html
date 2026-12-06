@@ -1,46 +1,46 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AIRBOT P7 · Interface de Contrôle Sécurisée (7 axes)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <title>AIRBOT P7 · Safe Control Interface (7-DOF)</title>
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <!-- Sticky Safety Header -->
   <header class="topbar" id="topbar">
     <div class="topbar-left">
       <div class="brand">
-        <span class="brand-dot" id="ws-dot" title="État WebSocket"></span>
+        <span class="brand-dot" id="ws-dot" title="WebSocket status"></span>
         <div>
-          <h1>AIRBOT P7 · Contrôle Sécurisé (7 axes)</h1>
-          <p class="subtitle" id="service-subtitle">arm-p7-sdk 1.2.8 · Asservissement couple &amp; vitesse</p>
+          <h1>AIRBOT P7 · Safe Control (7-DOF)</h1>
+          <p class="subtitle" id="service-subtitle">arm-p7-sdk 1.2.8 · Torque &amp; velocity limited control</p>
         </div>
       </div>
-      <button class="conn-pill" id="btn-open-conn" title="Configurer la connexion au robot P7">
+      <button class="conn-pill" id="btn-open-conn" title="Configure connection to AIRBOT P7">
         <span class="pill-indicator"></span>
-        <span id="conn-label">Simulation locale</span>
-        <span class="pill-edit">Configurer</span>
+        <span id="conn-label">Local Simulation</span>
+        <span class="pill-edit">Configure</span>
       </button>
     </div>
 
     <div class="topbar-right">
       <div class="safety-badge ok" id="safety-badge">
         <span class="safety-dot"></span>
-        <span id="safety-text">SÉCURITÉ OK</span>
+        <span id="safety-text">SAFETY OK</span>
       </div>
-      <button class="btn btn-arm hidden" id="btn-arm" title="Acquérir le bail de contrôle (après vérification de la zone)">
-        Activer le pilotage
+      <button class="btn btn-arm hidden" id="btn-arm" title="Acquire control lease (after verifying workspace is clear)">
+        Enable Control
       </button>
-      <button class="btn btn-disarm hidden" id="btn-disarm" title="Repasser en IDLE et relâcher le contrôle">
-        Lecture seule (IDLE)
+      <button class="btn btn-disarm hidden" id="btn-disarm" title="Return to IDLE and release control">
+        Read-Only (IDLE)
       </button>
-      <button class="btn btn-idle-reset" id="btn-reset-idle" title="Débloquer le bras : efface les erreurs et repasse en IDLE sans mouvement">
+      <button class="btn btn-idle-reset" id="btn-reset-idle" title="Recover arm: clear motor faults and switch back to IDLE with no motion">
         Reset IDLE
       </button>
-      <button class="btn btn-reset hidden" id="btn-reset">Réarmer</button>
-      <button class="btn btn-estop" id="btn-estop" title="Arrêt immédiat (Touche Espace)">
-        ARRÊT D'URGENCE
+      <button class="btn btn-reset hidden" id="btn-reset">Rearm</button>
+      <button class="btn btn-estop" id="btn-estop" title="Immediate stop (Spacebar)">
+        EMERGENCY STOP
       </button>
     </div>
   </header>
@@ -48,61 +48,61 @@
   <!-- Read-Only Observation Banner (default on real P7 connect) -->
   <div class="readonly-banner hidden" id="readonly-banner">
     <div class="fault-content">
-      <strong>Mode Observation (Lecture seule · Aucun mouvement envoyé au P7)</strong>
-      <span>Le robot reste en <code>IDLE</code>. Vérifiez la zone, les personnes autour et les limites avant d'activer le pilotage.</span>
+      <strong>Observation Mode (Read-Only · No motion commands sent to P7)</strong>
+      <span>The robot remains in <code>IDLE</code>. Check the workspace, nearby people, and safety limits before enabling control.</span>
     </div>
-    <button class="btn btn-arm" id="btn-arm-banner">Activer le pilotage</button>
+    <button class="btn btn-arm" id="btn-arm-banner">Enable Control</button>
   </div>
 
   <!-- Stuck Controller / Non-IDLE Recovery Banner -->
   <div class="stuck-banner hidden" id="stuck-banner">
     <div class="fault-content">
-      <strong id="stuck-title">Bras non disponible (bloqué hors IDLE)</strong>
-      <span id="stuck-reason">Le contrôleur du bras n'est pas en <code>IDLE</code> alors que le pilotage est verrouillé.</span>
+      <strong id="stuck-title">Arm unavailable (stuck outside IDLE)</strong>
+      <span id="stuck-reason">The arm controller is not in <code>IDLE</code> while control is locked.</span>
     </div>
-    <button class="btn btn-idle-reset" id="btn-reset-idle-banner">Débloquer → IDLE</button>
+    <button class="btn btn-idle-reset" id="btn-reset-idle-banner">Recover → IDLE</button>
   </div>
 
   <!-- Fault Banner (visible when E-Stop or Collision tripped) -->
   <div class="fault-banner hidden" id="fault-banner">
     <div class="fault-content">
-      <strong id="fault-title">Arrêt de sécurité actif</strong>
+      <strong id="fault-title">Safety Stop Active</strong>
       <span id="fault-reason"></span>
     </div>
-    <button class="btn btn-reset" id="btn-reset-banner">Vérifier la zone &amp; Réarmer</button>
+    <button class="btn btn-reset" id="btn-reset-banner">Check Workspace &amp; Rearm</button>
   </div>
 
   <!-- Profile & Mode Bar -->
   <section class="toolbar">
     <div class="toolbar-group">
-      <label class="group-label">Profil de sécurité</label>
+      <label class="group-label">Safety Profile</label>
       <div class="segmented" id="profile-buttons">
-        <button class="seg-btn active" data-profile="debutant">Débutant · Ultra-doux</button>
-        <button class="seg-btn" data-profile="collaboratif">Collaboratif</button>
-        <button class="seg-btn" data-profile="atelier">Standard Atelier</button>
+        <button class="seg-btn active" data-profile="debutant">Beginner · Ultra-Soft</button>
+        <button class="seg-btn" data-profile="collaboratif">Collaborative</button>
+        <button class="seg-btn" data-profile="atelier">Workshop Standard</button>
       </div>
       <span class="helper-text" id="profile-desc">
-        Vitesse très lente (≤ 20°/s) et couple très faible : le bras s'arrête au moindre contact.
+        Very low speed (≤ 20°/s) and low torque ceiling: the arm stops on light contact.
       </span>
     </div>
 
     <div class="toolbar-group">
-      <label class="group-label">Mode de contrôle</label>
+      <label class="group-label">Control Mode</label>
       <div class="segmented" id="mode-buttons">
-        <button class="seg-btn active" data-mode="position_mit" title="Commande en position temps réel avec plafond d'effort et de vitesse">
-          Servo (Temps réel)
+        <button class="seg-btn active" data-mode="position_mit" title="Real-time joint position servo with effort and velocity ceilings">
+          Servo (Real-time)
         </button>
-        <button class="seg-btn" data-mode="cartesian" title="Asservissement cartésien de l'outil : position X, Y, Z et rotations Roulis, Tangage, Lacet">
-          Outil (XYZ + Rot.)
+        <button class="seg-btn" data-mode="cartesian" title="Cartesian tool pose control: X, Y, Z position and Roll, Pitch, Yaw rotations">
+          Tool (XYZ + Rot.)
         </button>
-        <button class="seg-btn" data-mode="ptp" title="Trajectoire planifiée Point-à-Point (Controller.planning_control)">
-          PTP (Point-à-Point)
+        <button class="seg-btn" data-mode="ptp" title="Planned Point-to-Point trajectory (Controller.planning_control)">
+          PTP (Point-to-Point)
         </button>
-        <button class="seg-btn" data-mode="velocity" title="Maintenir les boutons +/- pour déplacer à vitesse plafonnée">
-          Vitesse (Jog)
+        <button class="seg-btn" data-mode="velocity" title="Hold +/- buttons to jog joints at capped velocity">
+          Velocity (Jog)
         </button>
-        <button class="seg-btn" data-mode="gravity_comp" title="Compense uniquement la gravité : le bras se guide à la main">
-          Gravité (Libre)
+        <button class="seg-btn" data-mode="gravity_comp" title="Gravity compensation only: guide the arm freely by hand">
+          Gravity (Free)
         </button>
       </div>
     </div>
@@ -115,14 +115,14 @@
       <div class="card viz-card">
         <div class="card-header">
           <div>
-            <h2>Visualisation temps réel · AIRBOT P7 (7 axes)</h2>
-            <p class="card-sub">Glissez sur la vue 3D pour tourner la caméra · Halo articulaire = charge en couple</p>
+            <h2>Live 3D View · AIRBOT P7 (7-DOF)</h2>
+            <p class="card-sub">Drag on the 3D view to orbit camera · Joint halo = torque load</p>
           </div>
           <div class="viz-actions">
-            <button class="btn btn-sm btn-warn" id="btn-obstacle" title="Simule un contact avec une personne ou un objet pour tester l'arrêt surcouple">
-              Simuler un contact / obstacle
+            <button class="btn btn-sm btn-warn" id="btn-obstacle" title="Simulate contact with a person or object to test over-torque stop">
+              Simulate Contact / Obstacle
             </button>
-            <button class="btn btn-sm btn-ghost" id="btn-reset-cam">Recentrer vue</button>
+            <button class="btn btn-sm btn-ghost" id="btn-reset-cam">Reset View</button>
           </div>
         </div>
 
@@ -130,13 +130,13 @@
           <canvas id="arm-canvas" width="760" height="420"></canvas>
           <div class="hud-overlay">
             <div class="hud-box">
-              <span class="hud-label">Position outil (TCP)</span>
+              <span class="hud-label">Tool Position (TCP)</span>
               <span class="hud-val" id="tcp-readout">X: 0.0 · Y: 0.0 · Z: 0.0 cm</span>
             </div>
             <div class="hud-clamps" id="clamp-badges">
-              <span class="clamp-pill" id="clamp-vel">Vitesse plafonnée</span>
-              <span class="clamp-pill" id="clamp-torque">Couple plafonné</span>
-              <span class="clamp-pill" id="clamp-z">Plancher Z actif</span>
+              <span class="clamp-pill" id="clamp-vel">Velocity Clamped</span>
+              <span class="clamp-pill" id="clamp-torque">Torque Clamped</span>
+              <span class="clamp-pill" id="clamp-z">Z-Floor Active</span>
             </div>
           </div>
         </div>
@@ -146,8 +146,8 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Télémétrie Couple &amp; Vitesse (J1–J7)</h2>
-            <p class="card-sub">Vert &lt; 65 % · Orange 65–90 % · Rouge &gt; 90 % (arrêt surcouple imminent)</p>
+            <h2>Torque &amp; Velocity Telemetry (J1–J7)</h2>
+            <p class="card-sub">Green &lt; 65% · Amber 65–90% · Red &gt; 90% (over-torque stop imminent)</p>
           </div>
         </div>
         <div class="telemetry-grid" id="telemetry-grid"></div>
@@ -160,8 +160,8 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Positions rapides sécurisées</h2>
-            <p class="card-sub">Trajectoire lissée et limitée en vitesse et en couple</p>
+            <h2>Quick Safe Poses</h2>
+            <p class="card-sub">Smoothed trajectory with velocity and torque limits</p>
           </div>
         </div>
         <div class="pose-grid" id="pose-grid"></div>
@@ -171,19 +171,19 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 id="ctrl-panel-title">Pilotage articulaire (Position sécurisée)</h2>
-            <p class="card-sub" id="ctrl-panel-sub">Déplacez les curseurs : le contrôleur lisse la vitesse et limite le couple.</p>
+            <h2 id="ctrl-panel-title">Joint Control (Safe Position)</h2>
+            <p class="card-sub" id="ctrl-panel-sub">Move sliders: the controller smooths speed and caps torque.</p>
           </div>
         </div>
 
         <div id="position-controls" class="joint-controls"></div>
         <div id="cartesian-controls" class="cart-panel hidden">
           <div class="cart-limits-bar">
-            <span id="cart-speed-readout">Vitesse outil ≤ 6 cm/s · Rotation ≤ 12.6 °/s</span>
-            <button class="btn btn-sm btn-ghost" id="btn-cart-sync">Copier pose actuelle</button>
+            <span id="cart-speed-readout">Tool speed ≤ 6 cm/s · Rotation ≤ 12.6 °/s</span>
+            <button class="btn btn-sm btn-ghost" id="btn-cart-sync">Copy Current Pose</button>
           </div>
           <div class="cart-steps">
-            <label>Pas position
+            <label>Position step
               <select id="cart-pos-step">
                 <option value="5">5 mm</option>
                 <option value="10" selected>10 mm</option>
@@ -191,7 +191,7 @@
                 <option value="50">50 mm</option>
               </select>
             </label>
-            <label>Pas rotation
+            <label>Rotation step
               <select id="cart-rot-step">
                 <option value="2">2°</option>
                 <option value="5" selected>5°</option>
@@ -202,7 +202,7 @@
           </div>
           <div class="cart-axes">
             <div class="cart-row" data-axis="x">
-              <div class="cart-meta"><strong>X (Avant/Arrière)</strong><span class="joint-val" id="cart-cur-x">0.0 mm</span></div>
+              <div class="cart-meta"><strong>X (Forward / Back)</strong><span class="joint-val" id="cart-cur-x">0.0 mm</span></div>
               <div class="cart-inputs">
                 <button class="btn btn-sm btn-ghost cart-jog" data-axis="x" data-sign="-1">− X</button>
                 <input type="number" id="cart-tgt-x" step="1" value="0" />
@@ -211,7 +211,7 @@
               </div>
             </div>
             <div class="cart-row" data-axis="y">
-              <div class="cart-meta"><strong>Y (Gauche/Droite)</strong><span class="joint-val" id="cart-cur-y">0.0 mm</span></div>
+              <div class="cart-meta"><strong>Y (Left / Right)</strong><span class="joint-val" id="cart-cur-y">0.0 mm</span></div>
               <div class="cart-inputs">
                 <button class="btn btn-sm btn-ghost cart-jog" data-axis="y" data-sign="-1">− Y</button>
                 <input type="number" id="cart-tgt-y" step="1" value="0" />
@@ -220,7 +220,7 @@
               </div>
             </div>
             <div class="cart-row" data-axis="z">
-              <div class="cart-meta"><strong>Z (Haut/Bas)</strong><span class="joint-val" id="cart-cur-z">0.0 mm</span></div>
+              <div class="cart-meta"><strong>Z (Up / Down)</strong><span class="joint-val" id="cart-cur-z">0.0 mm</span></div>
               <div class="cart-inputs">
                 <button class="btn btn-sm btn-ghost cart-jog" data-axis="z" data-sign="-1">− Z</button>
                 <input type="number" id="cart-tgt-z" step="1" value="0" />
@@ -229,7 +229,7 @@
               </div>
             </div>
             <div class="cart-row" data-axis="roll">
-              <div class="cart-meta"><strong>Rx · Roulis (Roll)</strong><span class="joint-val" id="cart-cur-roll">0.0°</span></div>
+              <div class="cart-meta"><strong>Rx · Roll</strong><span class="joint-val" id="cart-cur-roll">0.0°</span></div>
               <div class="cart-inputs">
                 <button class="btn btn-sm btn-ghost cart-jog" data-axis="roll" data-sign="-1">− Rx</button>
                 <input type="number" id="cart-tgt-roll" step="1" value="0" />
@@ -238,7 +238,7 @@
               </div>
             </div>
             <div class="cart-row" data-axis="pitch">
-              <div class="cart-meta"><strong>Ry · Tangage (Pitch)</strong><span class="joint-val" id="cart-cur-pitch">0.0°</span></div>
+              <div class="cart-meta"><strong>Ry · Pitch</strong><span class="joint-val" id="cart-cur-pitch">0.0°</span></div>
               <div class="cart-inputs">
                 <button class="btn btn-sm btn-ghost cart-jog" data-axis="pitch" data-sign="-1">− Ry</button>
                 <input type="number" id="cart-tgt-pitch" step="1" value="0" />
@@ -247,7 +247,7 @@
               </div>
             </div>
             <div class="cart-row" data-axis="yaw">
-              <div class="cart-meta"><strong>Rz · Lacet (Yaw)</strong><span class="joint-val" id="cart-cur-yaw">0.0°</span></div>
+              <div class="cart-meta"><strong>Rz · Yaw</strong><span class="joint-val" id="cart-cur-yaw">0.0°</span></div>
               <div class="cart-inputs">
                 <button class="btn btn-sm btn-ghost cart-jog" data-axis="yaw" data-sign="-1">− Rz</button>
                 <input type="number" id="cart-tgt-yaw" step="1" value="0" />
@@ -257,7 +257,7 @@
             </div>
           </div>
           <div class="cart-actions">
-            <button class="btn btn-sm btn-primary" id="btn-cart-apply">Aller à la pose cible (XYZ + Rot.)</button>
+            <button class="btn btn-sm btn-primary" id="btn-cart-apply">Move to Target Pose (XYZ + Rot.)</button>
           </div>
           <div class="modal-error hidden" id="cart-error"></div>
         </div>
@@ -266,79 +266,79 @@
           <div class="ptp-scaling">
             <div class="limit-item">
               <div class="limit-top">
-                <label for="slider-ptp-vel">Vitesse PTP</label>
+                <label for="slider-ptp-vel">PTP Velocity</label>
                 <strong id="val-ptp-vel">10 %</strong>
               </div>
               <input type="range" id="slider-ptp-vel" min="5" max="50" step="5" value="10" />
             </div>
             <div class="limit-item">
               <div class="limit-top">
-                <label for="slider-ptp-acc">Accélération PTP</label>
+                <label for="slider-ptp-acc">PTP Acceleration</label>
                 <strong id="val-ptp-acc">15 %</strong>
               </div>
               <input type="range" id="slider-ptp-acc" min="5" max="50" step="5" value="15" />
             </div>
           </div>
           <div class="ptp-actions">
-            <button class="btn btn-sm btn-ghost" id="btn-ptp-sync">Copier position actuelle</button>
-            <button class="btn btn-sm btn-primary" id="btn-ptp-exec">Exécuter le mouvement PTP</button>
+            <button class="btn btn-sm btn-ghost" id="btn-ptp-sync">Copy Current Position</button>
+            <button class="btn btn-sm btn-primary" id="btn-ptp-exec">Execute PTP Move</button>
           </div>
           <div class="modal-error hidden" id="ptp-error"></div>
         </div>
         <div id="velocity-controls" class="joint-controls hidden"></div>
         <div id="gravity-notice" class="notice-box hidden">
-          <strong>Mode Compensation de gravité actif</strong>
-          <p>Les moteurs compensent uniquement le poids du bras P7. Vous pouvez déplacer le robot librement à la main sans résistance.</p>
+          <strong>Gravity Compensation Mode Active</strong>
+          <p>Motors only compensate the weight of the P7 arm. You can guide the robot freely by hand without resistance.</p>
         </div>
 
         <div class="gripper-panel">
           <div class="gripper-header">
             <div>
-              <strong>Pince · Effecteur EEF</strong>
+              <strong>Gripper · EEF End-Effector</strong>
               <span class="eef-badge" id="eef-badge">G2P · IDLE</span>
             </div>
             <span class="joint-val" id="gripper-val">0.0 mm (0 %)</span>
           </div>
 
           <div class="gripper-actions">
-            <button class="btn btn-sm btn-primary gripper-btn" data-grip-action="open">Ouvrir (70 mm)</button>
-            <button class="btn btn-sm btn-ghost gripper-btn" data-grip-action="half">Mi-ouverte (35 mm)</button>
-            <button class="btn btn-sm btn-warn gripper-btn" data-grip-action="close">Fermer doux (0 mm)</button>
-            <button class="btn btn-sm btn-ghost gripper-btn" data-grip-action="idle" title="Relâche la force moteur de la pince">Relâcher (IDLE)</button>
+            <button class="btn btn-sm btn-primary gripper-btn" data-grip-action="open">Open (70 mm)</button>
+            <button class="btn btn-sm btn-ghost gripper-btn" data-grip-action="half">Half-Open (35 mm)</button>
+            <button class="btn btn-sm btn-warn gripper-btn" data-grip-action="close">Soft Close (0 mm)</button>
+            <button class="btn btn-sm btn-ghost gripper-btn" data-grip-action="idle" title="Release gripper motor torque">Release (IDLE)</button>
           </div>
 
           <input type="range" id="gripper-slider" min="0" max="100" value="0" />
           <div class="gripper-labels">
-            <span>Fermée (0 mm)</span>
+            <span>Closed (0 mm)</span>
             <span>35 mm</span>
-            <span>Ouverte (70 mm)</span>
+            <span>Open (70 mm)</span>
           </div>
 
           <div class="gripper-telemetry">
             <div class="meter-row">
               <div class="meter-meta">
-                <span>Effort pince (serrage)</span>
+                <span>Gripper Effort (Clamping)</span>
                 <span id="grip-eff-readout">0.00 / 3.00</span>
               </div>
               <div class="meter-track"><div class="meter-fill" id="meter-grip-eff"></div></div>
             </div>
             <div class="gripper-stats">
-              <span id="grip-vel-readout">Vitesse : 0.0 mm/s</span>
-              <span id="grip-temp-readout">Temp. : 29°C</span>
+              <span id="grip-vel-readout">Speed: 0.0 mm/s</span>
+              <span id="grip-temp-readout">Temp: 29°C</span>
             </div>
           </div>
 
           <div class="gripper-limits">
             <div class="limit-item">
               <div class="limit-top">
-                <label for="slider-grip-speed">Vitesse max pince</label>
+                <label for="slider-grip-speed">Max Gripper Speed</label>
                 <strong id="val-grip-speed">50 mm/s</strong>
               </div>
               <input type="range" id="slider-grip-speed" min="10" max="200" step="10" value="50" />
             </div>
             <div class="limit-item">
               <div class="limit-top">
-                <label for="slider-grip-effort">Effort max pince (sécurité objets/doigts)</label>
+                <label for="slider-grip-effort">Max Gripper Effort (object/finger safety)</label>
                 <strong id="val-grip-effort">3.0</strong>
               </div>
               <input type="range" id="slider-grip-effort" min="1" max="15" step="0.5" value="3" />
@@ -351,51 +351,51 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Limites d'asservissement (Couple &amp; Vitesse)</h2>
-            <p class="card-sub">Réglages appliqués immédiatement dans la boucle 50 Hz</p>
+            <h2>Control Safety Limits (Torque &amp; Velocity)</h2>
+            <p class="card-sub">Settings applied immediately in the 50 Hz control loop</p>
           </div>
         </div>
 
         <div class="limits-list">
           <div class="limit-item">
             <div class="limit-top">
-              <label for="slider-speed">Plafond de vitesse globale</label>
+              <label for="slider-speed">Global Velocity Ceiling</label>
               <strong id="val-speed">100 %</strong>
             </div>
             <input type="range" id="slider-speed" min="10" max="100" step="5" value="100" />
-            <span class="limit-hint">Réduit la vitesse maximale autorisée sur les 7 axes (rampe d'accélération incluse).</span>
+            <span class="limit-hint">Reduces maximum allowed speed across all 7 joints and Cartesian tool motion.</span>
           </div>
 
           <div class="limit-item">
             <div class="limit-top">
-              <label for="slider-torque">Plafond de couple / effort (eff)</label>
+              <label for="slider-torque">Torque / Effort Ceiling (eff)</label>
               <strong id="val-torque">100 %</strong>
             </div>
             <input type="range" id="slider-torque" min="20" max="100" step="5" value="100" />
-            <span class="limit-hint">Limite l'effort transmis aux moteurs (N·m) et le seuil d'arrêt surcouple automatique.</span>
+            <span class="limit-hint">Limits motor effort (N·m) and the automatic over-torque collision stop threshold.</span>
           </div>
 
           <div class="limit-item">
             <div class="limit-top">
-              <label for="slider-stiffness">Souplesse / Rigidité (Kp)</label>
+              <label for="slider-stiffness">Compliance / Stiffness (Kp)</label>
               <strong id="val-stiffness">100 %</strong>
             </div>
             <input type="range" id="slider-stiffness" min="20" max="100" step="5" value="100" />
-            <span class="limit-hint">Réduit la fenêtre d'erreur autorisée pour un comportement encore plus doux au contact.</span>
+            <span class="limit-hint">Reduces the allowed position error window for softer behavior on contact.</span>
           </div>
 
           <div class="limit-item">
             <div class="limit-top">
-              <label for="slider-zmin">Plancher virtuel de table (Z min)</label>
+              <label for="slider-zmin">Virtual Table Floor (Z min · Sim)</label>
               <strong id="val-zmin">8 cm</strong>
             </div>
             <input type="range" id="slider-zmin" min="0" max="30" step="1" value="8" />
-            <span class="limit-hint">Empêche l'outil de descendre sous cette hauteur pour protéger la table et le matériel.</span>
+            <span class="limit-hint">Prevents the tool from dropping below this height in Simulation to protect the table.</span>
           </div>
 
           <label class="toggle-row">
             <input type="checkbox" id="chk-collision" checked />
-            <span>Arrêt automatique immédiat en cas de surcouple / contact détecté</span>
+            <span>Immediate automatic stop on over-torque / contact detection</span>
           </label>
         </div>
       </div>
@@ -404,8 +404,8 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Journal de sécurité</h2>
-            <p class="card-sub">Historique temps réel des limites, contacts et changements de mode</p>
+            <h2>Safety Event Log</h2>
+            <p class="card-sub">Real-time history of limits, contacts, and mode changes</p>
           </div>
         </div>
         <ul class="event-log" id="event-log"></ul>
@@ -417,51 +417,51 @@
   <div class="modal-backdrop hidden" id="conn-modal">
     <div class="modal">
       <div class="modal-header">
-        <h3>Connexion à l'AIRBOT P7 (`arm-p7-sdk` 1.2.8)</h3>
+        <h3>Connect to AIRBOT P7 (<code>arm-p7-sdk</code> 1.2.8)</h3>
         <button class="btn-close" id="btn-close-conn">&times;</button>
       </div>
       <div class="modal-body">
         <p class="modal-note">
-          Toute connexion au vrai AIRBOT P7 démarre en <strong>Lecture seule (IDLE)</strong> : aucun mouvement n'est envoyé tant que vous ne cliquez pas sur <em>Activer le pilotage</em>.
+          Every connection to the real AIRBOT P7 starts in <strong>Read-Only (IDLE)</strong>: no motion is sent until you click <em>Enable Control</em>.
         </p>
 
         <div class="driver-tabs" id="driver-tabs">
           <button class="tab-btn active" data-driver="p7_grpc">AIRBOT P7 · gRPC (:50071)</button>
           <button class="tab-btn" data-driver="p7_dds">AIRBOT P7 · DDS</button>
-          <button class="tab-btn" data-driver="simulation">Simulation 7 axes</button>
+          <button class="tab-btn" data-driver="simulation">7-DOF Simulation</button>
         </div>
 
         <div class="driver-form" id="form-p7_grpc">
-          <label>Adresse IP du P7 <input type="text" id="inp-grpc-host" value="192.168.25.201" /></label>
-          <label>Port gRPC <input type="number" id="inp-grpc-port" value="50071" /></label>
-          <p class="form-hint">Utilise <code>AirbotClient(backend="grpc")</code> de <code>arm-p7-sdk</code> 1.2.8.</p>
+          <label>P7 IP Address <input type="text" id="inp-grpc-host" value="192.168.25.201" /></label>
+          <label>gRPC Port <input type="number" id="inp-grpc-port" value="50071" /></label>
+          <p class="form-hint">Uses <code>AirbotClient(backend="grpc")</code> from <code>arm-p7-sdk</code> 1.2.8.</p>
         </div>
 
         <div class="driver-form hidden" id="form-p7_dds">
           <label>DDS Domain ID <input type="number" id="inp-dds-domain" value="0" /></label>
-          <label>Côté (side)
+          <label>Side
             <select id="inp-dds-side">
-              <option value="none">none (bras unique)</option>
+              <option value="none">none (single arm)</option>
               <option value="left">left</option>
               <option value="right">right</option>
             </select>
           </label>
-          <p class="form-hint">Utilise <code>AirbotClient(backend="dds")</code> de <code>arm-p7-sdk</code> 1.2.8.</p>
+          <p class="form-hint">Uses <code>AirbotClient(backend="dds")</code> from <code>arm-p7-sdk</code> 1.2.8.</p>
         </div>
 
         <div class="driver-form hidden" id="form-simulation">
-          <p>Simulateur physique 7 axes intégré avec gravité, inertie et test de contact/obstacle.</p>
+          <p>Built-in 7-DOF physics simulator with gravity, inertia, and contact/obstacle testing.</p>
         </div>
 
         <div class="modal-error hidden" id="conn-error"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" id="btn-cancel-conn">Annuler</button>
-        <button class="btn btn-primary" id="btn-apply-conn">Connecter (Lecture seule)</button>
+        <button class="btn btn-ghost" id="btn-cancel-conn">Cancel</button>
+        <button class="btn btn-primary" id="btn-apply-conn">Connect (Read-Only)</button>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>
