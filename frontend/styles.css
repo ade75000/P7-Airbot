@@ -768,6 +768,26 @@ input[type="range"] {
   gap: 8px;
 }
 
+.btn-idle-reset {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+.btn-idle-reset:hover:not(:disabled) {
+  background: #fde68a;
+}
+
+.stuck-banner {
+  background: #fffbeb;
+  border-bottom: 1px solid #f59e0b;
+  padding: 10px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  color: #78350f;
+}
+
 .gripper-labels {
   display: flex;
   justify-content: space-between;

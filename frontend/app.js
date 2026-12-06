@@ -25,6 +25,10 @@
   const btnArm = document.getElementById("btn-arm");
   const btnArmBanner = document.getElementById("btn-arm-banner");
   const btnDisarm = document.getElementById("btn-disarm");
+  const btnResetIdle = document.getElementById("btn-reset-idle");
+  const btnResetIdleBanner = document.getElementById("btn-reset-idle-banner");
+  const stuckBanner = document.getElementById("stuck-banner");
+  const stuckReason = document.getElementById("stuck-reason");
   const btnReset = document.getElementById("btn-reset");
   const btnResetBanner = document.getElementById("btn-reset-banner");
   const btnEstop = document.getElementById("btn-estop");
@@ -283,6 +287,14 @@
     btnArm.classList.toggle("hidden", armed || !safe);
     btnDisarm.classList.toggle("hidden", !armed || !safe);
     readonlyBanner.classList.toggle("hidden", armed || !safe);
+
+    // Show stuck-recovery banner if arm reports non-IDLE (e.g. SERVO_CONTROL or EMERGENCY_STOPPED) while disarmed
+    const fsmUpper = String(svc.fsm_state || "IDLE").toUpperCase();
+    const isStuck = !armed && fsmUpper !== "IDLE" && fsmUpper !== "UNKNOWN";
+    stuckBanner.classList.toggle("hidden", !isStuck);
+    if (isStuck) {
+      stuckReason.textContent = `État actuel du P7 : FSM=${svc.fsm_state} · Contrôleur=${svc.controller_state || "inconnu"}. Cliquez sur « Débloquer → IDLE » pour tenter un retour IDLE sans mouvement.`;
+    }
 
     // Safety status pill
     if (!safe) {
@@ -688,6 +700,30 @@
   }
   btnArm.addEventListener("click", requestArm);
   btnArmBanner.addEventListener("click", requestArm);
+
+  async function requestResetIdle() {
+    const okConfirm = window.confirm(
+      "Lancer un Reset / Retour IDLE (efface les erreurs moteur et repasse le contrôleur en IDLE, aucun ordre de mouvement) ?"
+    );
+    if (!okConfirm) return;
+    btnResetIdle.disabled = true;
+    btnResetIdleBanner.disabled = true;
+    try {
+      const res = await apiPost("/api/reset-idle", {});
+      const msg =
+        (res.data && res.data.result && res.data.result.message) ||
+        (res.data && res.data.error) ||
+        (res.ok ? "Bras remis en IDLE." : "Reset IDLE incomplet.");
+      if (!res.ok) {
+        alert(msg);
+      }
+    } finally {
+      btnResetIdle.disabled = false;
+      btnResetIdleBanner.disabled = false;
+    }
+  }
+  btnResetIdle.addEventListener("click", requestResetIdle);
+  btnResetIdleBanner.addEventListener("click", requestResetIdle);
 
   window.addEventListener("keydown", (e) => {
     if (e.code === "Space" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {

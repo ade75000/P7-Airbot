@@ -248,8 +248,24 @@ class SimDriver(RobotDriver):
         self._gripper_error = 0
         self._obstacle_joint = None
         self._obstacle_torque = 0.0
-        self._fsm_state = "RUNNING" if self._control_acquired else "IDLE"
-        self._controller_state = "servo_control" if self._control_acquired else "idle"
+        self._v = [0.0] * NUM_JOINTS
+        self._eef_mode = "idle"
+        self._fsm_state = "IDLE"
+        self._controller_state = "idle"
+
+    def reset_to_idle(self, preempt_source: str = "teleoperation") -> dict:
+        self._control_acquired = False
+        self._gravity_comp = False
+        self.reset_error()
+        return {
+            "ok": True,
+            "switched_to_idle": True,
+            "preempted": False,
+            "needs_physical_reboot": False,
+            "fsm_state": self._fsm_state,
+            "controller_state": self._controller_state,
+            "message": "Simulateur remis en IDLE (verrouillé, aucun mouvement).",
+        }
 
     def inject_obstacle(self, joint_index: Optional[int], torque_nm: float) -> None:
         self._obstacle_joint = joint_index if joint_index is not None else 1

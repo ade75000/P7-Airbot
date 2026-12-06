@@ -173,6 +173,26 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         ctrl.reset_faults()
         return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
 
+    async def post_reset_idle(request: Request) -> JSONResponse:
+        try:
+            body: Dict[str, Any] = await request.json()
+        except Exception:
+            body = {}
+        preempt_source = str(body.get("preempt_source", "teleoperation")).strip() or "teleoperation"
+        try:
+            result = ctrl.reset_to_idle(preempt_source=preempt_source)
+            return JSONResponse(
+                {
+                    "ok": bool(result.get("ok")),
+                    "result": result,
+                    "snapshot": ctrl.get_snapshot(),
+                },
+                status_code=200 if result.get("ok") else 409,
+            )
+        except Exception as exc:
+            ctrl.log_event("warn", f"Reset IDLE impossible : {exc}")
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
     async def post_obstacle(request: Request) -> JSONResponse:
         try:
             body = await request.json()
@@ -236,6 +256,7 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         Route("/api/mode", post_mode, methods=["POST"]),
         Route("/api/estop", post_estop, methods=["POST"]),
         Route("/api/reset", post_reset, methods=["POST"]),
+        Route("/api/reset-idle", post_reset_idle, methods=["POST"]),
         Route("/api/obstacle", post_obstacle, methods=["POST"]),
         Route("/api/connect", post_connect, methods=["POST"]),
         WebSocketRoute("/ws", ws_endpoint),

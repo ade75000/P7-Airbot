@@ -608,6 +608,21 @@ class RobotController:
             "Arrêt d'urgence levé : le bras reste verrouillé (Lecture seule). Cliquez sur « Activer le pilotage » pour reprendre.",
         )
 
+    def reset_to_idle(self, preempt_source: str = "teleoperation") -> Dict[str, Any]:
+        """Safe zero-motion recovery mode: clear faults & return arm/EEF to IDLE (locked)."""
+        result = self.driver.reset_to_idle(preempt_source=preempt_source)
+        self.supervisor.reset_faults()
+        self.control_armed = False
+        self.control_mode = "position_mit"
+        self.ptp_active = False
+        self.state = self.driver.read_state()
+        self.target_q = list(self.state.q)
+        self.ptp_target_q = list(self.state.q)
+        self.target_v = [0.0] * NUM_JOINTS
+        level = "info" if result.get("ok") else "warn"
+        self.log_event(level, str(result.get("message", "Reset IDLE exécuté.")))
+        return result
+
     def inject_obstacle(self, joint_index: int = 1, torque_nm: Optional[float] = None) -> None:
         if self.driver.driver_type != "simulation":
             raise RuntimeError("La simulation d'obstacle n'est disponible qu'en mode Simulation.")
