@@ -199,8 +199,12 @@ class RobotController:
         self._tick_count += 1
         self.state = self.driver.read_state()
 
+        # STRICT READ-ONLY GATE: while disarmed (control_armed=False), only monitor
+        # torque ratios for display — NEVER trip collision stop or send set_arm_emergency_stop(True)!
         tripped, reason, torque_ratios = self.supervisor.check_torque_and_collision(
-            self.state.torque, self.state.external_torque
+            self.state.torque,
+            self.state.external_torque,
+            allow_trip=self.control_armed,
         )
         self.torque_ratios = torque_ratios
 
