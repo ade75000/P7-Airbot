@@ -735,3 +735,35 @@ def test_sim_cartesian_moves_tcp_xyz_and_rpy():
     end_pitch = snap["cartesian"]["rpy_deg"][1]
     assert end_pos[2] > start_pos[2] + 0.015
     assert end_pitch < start_pitch - 3.0
+
+
+def test_p7_startup_tolerates_initial_joint_state_error_and_fallback_stays_disarmed():
+    """Transient get_arm_joint_state error must not drop P7 to Simulation, and any Sim fallback stays disarmed."""
+    from backend.server import build_initial_controller
+
+    class FlakyInitialJointClient(FakeP7Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.js_calls = 0
+
+        def get_arm_joint_state(self) -> Any:
+            self.js_calls += 1
+            if self.js_calls == 1:
+                raise RuntimeError("UNAVAILABLE: initial joint state stream not ready")
+            return super().get_arm_joint_state()
+
+    fake = FlakyInitialJointClient()
+    drv = AirbotP7Driver(backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: fake)
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (test)")
+    snap = ctrl.get_snapshot()
+    assert snap["connection"]["driver"] == "p7_grpc"
+    assert snap["control_armed"] is False
+    assert snap["meta"]["pid"] > 0
+    assert "controller.py" in snap["meta"]["controller_file"]
+
+    # Fallback to Simulation when P7 is unreachable MUST stay disarmed (IDLE)
+    sim_ctrl = build_initial_controller(backend="p7_grpc", host="127.0.0.1", port=1)
+    sim_snap = sim_ctrl.get_snapshot()
+    assert sim_snap["connection"]["driver"] == "simulation"
+    assert sim_snap["control_armed"] is False
+    assert sim_snap["service"]["fsm_state"] == "IDLE"

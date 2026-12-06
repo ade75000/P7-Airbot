@@ -92,15 +92,16 @@ class AirbotP7Driver(RobotDriver):
                     client_name="airbot-p7-safe-ui",
                 )
 
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 8.0
         svc = None
+        last_err: Optional[Exception] = None
         while time.monotonic() < deadline:
             try:
                 svc = client.get_service_state()
                 if svc is not None and getattr(svc, "valid", False):
                     break
-            except Exception:
-                pass
+            except Exception as exc:
+                last_err = exc
             time.sleep(0.1)
 
         if svc is None or not getattr(svc, "valid", False):
@@ -109,8 +110,9 @@ class AirbotP7Driver(RobotDriver):
             except Exception:
                 pass
             target = f"{self.host}:{self.port}" if self.backend == "grpc" else f"DDS domain {self.domain_id}"
+            detail = f" ({last_err})" if last_err is not None else ""
             raise RuntimeError(
-                f"Service AIRBOT P7 indisponible sur {target} après 5 s. "
+                f"Service AIRBOT P7 indisponible sur {target} après 8 s{detail}. "
                 "Vérifiez l'alimentation du bras et l'adresse IP, ou restez en mode Simulation."
             )
 
@@ -202,8 +204,16 @@ class AirbotP7Driver(RobotDriver):
         if self._client is None:
             raise RuntimeError("Client AIRBOT P7 non connecté.")
 
-        svc = self._client.get_service_state()
-        js = self._client.get_arm_joint_state()
+        svc = None
+        try:
+            svc = self._client.get_service_state()
+        except Exception:
+            pass
+        js = None
+        try:
+            js = self._client.get_arm_joint_state()
+        except Exception:
+            pass
         ms = None
         try:
             ms = self._client.get_arm_motor_state()

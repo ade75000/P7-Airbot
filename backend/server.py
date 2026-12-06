@@ -49,9 +49,25 @@ def build_initial_controller(
 
     if chosen in ("p7_grpc", "grpc"):
         try:
+            print(
+                f"[P7-UI] Connexion initiale AIRBOT P7 gRPC ({p7_host}:{p7_port}) "
+                f"depuis {Path(__file__).resolve()} (PID={os.getpid()})...",
+                flush=True,
+            )
             drv = AirbotP7Driver(backend="grpc", host=p7_host, port=p7_port)
-            return RobotController(drv, endpoint_label=f"AIRBOT P7 gRPC ({p7_host}:{p7_port})")
+            ctrl = RobotController(drv, endpoint_label=f"AIRBOT P7 gRPC ({p7_host}:{p7_port})")
+            print(
+                f"[P7-UI] Connecté P7 gRPC en LECTURE SEULE (control_armed={ctrl.control_armed}, "
+                f"fsm={ctrl.state.fsm_state}, controller={ctrl.state.controller_state}).",
+                flush=True,
+            )
+            return ctrl
         except Exception as exc:
+            print(
+                f"[P7-UI] ERREUR connexion initiale P7 gRPC ({p7_host}:{p7_port}) : {exc!r} "
+                "— basculement en Simulation (control_armed=False).",
+                flush=True,
+            )
             ctrl = RobotController(SimDriver())
             ctrl.log_event(
                 "warn",
@@ -61,9 +77,25 @@ def build_initial_controller(
 
     if chosen in ("p7_dds", "dds"):
         try:
+            print(
+                f"[P7-UI] Connexion initiale AIRBOT P7 DDS (domain={p7_domain}) "
+                f"depuis {Path(__file__).resolve()} (PID={os.getpid()})...",
+                flush=True,
+            )
             drv = AirbotP7Driver(backend="dds", domain_id=p7_domain, side=p7_side)
-            return RobotController(drv, endpoint_label=f"AIRBOT P7 DDS (domain={p7_domain})")
+            ctrl = RobotController(drv, endpoint_label=f"AIRBOT P7 DDS (domain={p7_domain})")
+            print(
+                f"[P7-UI] Connecté P7 DDS en LECTURE SEULE (control_armed={ctrl.control_armed}, "
+                f"fsm={ctrl.state.fsm_state}, controller={ctrl.state.controller_state}).",
+                flush=True,
+            )
+            return ctrl
         except Exception as exc:
+            print(
+                f"[P7-UI] ERREUR connexion initiale P7 DDS (domain={p7_domain}) : {exc!r} "
+                "— basculement en Simulation (control_armed=False).",
+                flush=True,
+            )
             ctrl = RobotController(SimDriver())
             ctrl.log_event(
                 "warn",
@@ -71,6 +103,11 @@ def build_initial_controller(
             )
             return ctrl
 
+    print(
+        f"[P7-UI] Démarrage en Simulation (control_armed=False) "
+        f"depuis {Path(__file__).resolve()} (PID={os.getpid()}).",
+        flush=True,
+    )
     return RobotController(SimDriver())
 
 
@@ -101,6 +138,12 @@ def create_app(controller: RobotController | None = None) -> Starlette:
             ctrl.log_event("warn", msg)
             return JSONResponse({"ok": False, "error": msg}, status_code=400)
         try:
+            client_host = request.client.host if request.client else "unknown"
+            print(
+                f"[P7-UI] POST /api/arm (confirm=True) depuis {client_host} "
+                f"(driver={ctrl.driver.driver_type})",
+                flush=True,
+            )
             ctrl.arm_control()
             return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
         except Exception as exc:
@@ -237,6 +280,11 @@ def create_app(controller: RobotController | None = None) -> Starlette:
     async def post_connect(request: Request) -> JSONResponse:
         body = await request.json()
         try:
+            client_host = request.client.host if request.client else "unknown"
+            print(
+                f"[P7-UI] POST /api/connect depuis {client_host} : {body}",
+                flush=True,
+            )
             info = ctrl.switch_driver(body)
             return JSONResponse({"ok": True, "connection": info, "snapshot": ctrl.get_snapshot()})
         except Exception as exc:
