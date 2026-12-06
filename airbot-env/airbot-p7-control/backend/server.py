@@ -81,9 +81,17 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         return FileResponse(FRONTEND_DIR / "index.html")
 
     async def get_state(_: Request) -> JSONResponse:
-        return JSONResponse(ctrl.get_snapshot())
+        return JSONResponse(ctrl.get_snapshot(), headers={"Cache-Control": "no-store"})
 
-    async def post_arm(_: Request) -> JSONResponse:
+    async def post_arm(request: Request) -> JSONResponse:
+        try:
+            body: Dict[str, Any] = await request.json()
+        except Exception:
+            body = {}
+        if body.get("confirm") is not True:
+            msg = "Confirmation explicite requise (`{\"confirm\": true}`) pour activer le pilotage."
+            ctrl.log_event("warn", msg)
+            return JSONResponse({"ok": False, "error": msg}, status_code=400)
         try:
             ctrl.arm_control()
             return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
@@ -100,6 +108,15 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         try:
             ctrl.supervisor.heartbeat()
             ctrl.handle_gripper_command(body)
+            return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def post_ptp(request: Request) -> JSONResponse:
+        body: Dict[str, Any] = await request.json()
+        try:
+            ctrl.supervisor.heartbeat()
+            ctrl.handle_ptp_command(body)
             return JSONResponse({"ok": True, "snapshot": ctrl.get_snapshot()})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -212,6 +229,7 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         Route("/api/arm", post_arm, methods=["POST"]),
         Route("/api/disarm", post_disarm, methods=["POST"]),
         Route("/api/gripper", post_gripper, methods=["POST"]),
+        Route("/api/ptp", post_ptp, methods=["POST"]),
         Route("/api/command", post_command, methods=["POST"]),
         Route("/api/profile", post_profile, methods=["POST"]),
         Route("/api/limits", post_limits, methods=["POST"]),
@@ -230,9 +248,6 @@ def create_app(controller: RobotController | None = None) -> Starlette:
     )
     app.state.controller = ctrl
     return app
-
-
-app = create_app()
 
 
 def main() -> None:

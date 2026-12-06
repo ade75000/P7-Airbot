@@ -84,6 +84,24 @@ class RobotDriver(ABC):
     def exit_gravity_compensation(self) -> None:
         """Return from gravity compensation to safe servo control."""
 
+    def enter_ptp_mode(self) -> None:
+        """Switch controller to planned point-to-point (planning_control) mode."""
+        return None
+
+    def exit_ptp_mode(self) -> None:
+        """Return from planning_control to safe servo_control mode."""
+        return None
+
+    def send_ptp_joint(
+        self,
+        q_target: List[float],
+        torque_limit: List[float],
+        velocity_scaling: float = 0.1,
+        acceleration_scaling: float = 0.15,
+    ) -> None:
+        """Dispatch a single planned PTP joint trajectory with effort & speed scaling limits."""
+        raise NotImplementedError("PTP mode not implemented by this driver.")
+
     @abstractmethod
     def set_gripper(
         self,

@@ -191,6 +191,28 @@ class SimDriver(RobotDriver):
         if self._control_acquired:
             self._controller_state = "servo_control"
 
+    def enter_ptp_mode(self) -> None:
+        if not self._control_acquired:
+            return
+        self._gravity_comp = False
+        self._controller_state = "planning_control"
+
+    def exit_ptp_mode(self) -> None:
+        if self._control_acquired:
+            self._controller_state = "servo_control"
+
+    def send_ptp_joint(
+        self,
+        q_target: List[float],
+        torque_limit: List[float],
+        velocity_scaling: float = 0.1,
+        acceleration_scaling: float = 0.15,
+    ) -> None:
+        # Simulation executes the smooth PTP trajectory via the 50 Hz supervisor loop
+        if not self._control_acquired:
+            return
+        self._controller_state = "planning_control"
+
     def set_gripper(
         self,
         ratio: float,

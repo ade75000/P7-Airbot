@@ -270,7 +270,10 @@ def test_p7_driver_strictly_readonly_on_connect_and_safe_on_arm():
 
 def test_obstacle_simulation_triggers_collision_stop_7dof():
     ctrl = RobotController()
+    assert ctrl.control_armed is False
     assert ctrl.state.q and len(ctrl.state.q) == 7
+    ctrl.arm_control()
+    assert ctrl.control_armed is True
     ctrl.inject_obstacle(joint_index=1)
     for _ in range(15):
         ctrl.step_once(0.02)
@@ -280,7 +283,8 @@ def test_obstacle_simulation_triggers_collision_stop_7dof():
     assert not ctrl.control_armed
     ctrl.reset_faults()
     assert ctrl.supervisor.is_safe_to_move
-    assert ctrl.control_armed
+    # Must stay locked after reset until explicitly armed
+    assert ctrl.control_armed is False
 
 
 def _find_free_port() -> int:
@@ -324,17 +328,29 @@ def test_http_and_websocket_api_7dof():
     try:
         assert snap["state"]["num_joints"] == 7
         assert len(snap["state"]["q"]) == 7
-        assert snap["control_armed"] is True
+        # MUST ALWAYS start locked (control_armed=False) on every backend
+        assert snap["control_armed"] is False
 
-        # Disarm -> pose command must be rejected with 400
-        code, res = _http_json(f"{base}/api/disarm", "POST", {})
-        assert code == 200 and res["snapshot"]["control_armed"] is False
-
+        # Pose command while locked must be rejected with 400
         code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})
         assert code == 400 and res["ok"] is False
 
-        # Arm -> pose command succeeds
+        # POST /api/arm without explicit {"confirm": true} MUST be rejected
         code, res = _http_json(f"{base}/api/arm", "POST", {})
+        assert code == 400 and res["ok"] is False
+
+        # Arm with explicit confirmation -> pose command succeeds
+        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True})
+        assert code == 200 and res["snapshot"]["control_armed"] is True
+
+        # Disarm -> pose command rejected again
+        code, res = _http_json(f"{base}/api/disarm", "POST", {})
+        assert code == 200 and res["snapshot"]["control_armed"] is False
+        code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})
+        assert code == 400 and res["ok"] is False
+
+        # Re-arm with confirmation -> pose command succeeds
+        code, res = _http_json(f"{base}/api/arm", "POST", {"confirm": True})
         assert code == 200 and res["snapshot"]["control_armed"] is True
 
         code, res = _http_json(f"{base}/api/command", "POST", {"pose": "gauche"})
@@ -351,11 +367,19 @@ def test_http_and_websocket_api_7dof():
         code, res = _http_json(f"{base}/api/gripper", "POST", {"action": "idle"})
         assert code == 200 and res["snapshot"]["state"]["eef_mode"] == "idle"
 
-        # E-Stop & Reset
+        # PTP mode via HTTP API (preview then execute)
+        code, res = _http_json(f"{base}/api/mode", "POST", {"mode": "ptp"})
+        assert code == 200 and res["snapshot"]["mode"] == "ptp"
+        code, res = _http_json(f"{base}/api/ptp", "POST", {"pose": "droite", "velocity_scaling": 0.15, "acceleration_scaling": 0.2})
+        assert code == 200 and res["snapshot"]["ptp"]["velocity_scaling"] == 0.15
+        assert res["snapshot"]["ptp"]["acceleration_scaling"] == 0.2
+
+        # E-Stop & Reset -> must stay locked after reset
         code, res = _http_json(f"{base}/api/estop", "POST", {})
         assert code == 200 and res["snapshot"]["safety"]["estop_active"] is True
         code, res = _http_json(f"{base}/api/reset", "POST", {})
         assert code == 200 and res["snapshot"]["safety"]["safe_to_move"] is True
+        assert res["snapshot"]["control_armed"] is False
 
         # WebSocket snapshot has 7 joints
         async def check_ws():
@@ -405,3 +429,41 @@ def test_p7_gripper_readonly_then_armed_csp():
     # Disarm must return EEF to idle
     ctrl.disarm_control()
     assert "switch_eef_control_mode:idle" in fake.calls
+
+
+def test_p7_ptp_mode_readonly_then_armed_planning():
+    fake = FakeP7Client()
+    drv = AirbotP7Driver(
+        backend="grpc",
+        host="192.168.25.201",
+        port=50071,
+        client_factory=lambda: fake,
+    )
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+
+    # Preview-only staging while disarmed must NEVER move or switch controller
+    ctrl.handle_ptp_command({"pose": "gauche", "preview_only": True})
+    assert fake.moved is False
+    assert not any(c.startswith("switch_controller") for c in fake.calls)
+
+    # Execute PTP while disarmed must be rejected
+    try:
+        ctrl.handle_ptp_command({"pose": "gauche"})
+        assert False, "Expected RuntimeError when disarmed"
+    except RuntimeError:
+        pass
+    assert fake.moved is False
+
+    # Arm -> execute PTP -> switches to planning_control & sends clamped velocity/accel/eff
+    ctrl.arm_control()
+    ctrl.handle_ptp_command({"pose": "gauche", "velocity_scaling": 0.99, "acceleration_scaling": 0.99})
+    assert "switch_controller:planning_control" in fake.calls
+    assert fake.moved is True
+    assert fake.last_move_opts["motion_type"] == "ptp"
+    assert fake.last_move_opts["velocity_scaling_factor"] <= 0.50
+    assert fake.last_move_opts["acceleration_scaling_factor"] <= 0.50
+    assert len(fake.last_move_opts["eff"]) == 7
+
+    # Disarm returns to idle
+    ctrl.disarm_control()
+    assert "switch_controller:idle" in fake.calls

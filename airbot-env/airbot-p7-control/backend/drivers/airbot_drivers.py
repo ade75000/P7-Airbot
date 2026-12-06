@@ -345,6 +345,69 @@ class AirbotP7Driver(RobotDriver):
         self._client.switch_controller(ctrl_enum, timeout_ms=3_000)
         self._active_controller = "servo_control"
 
+    def enter_ptp_mode(self) -> None:
+        if self._client is None or not self._control_acquired:
+            return
+        sdk = self._import_sdk() if self._client_factory is None else None
+        ctrl_enum = sdk.Controller.planning_control if sdk is not None else "planning_control"
+        sw_ok = bool(self._client.switch_controller(ctrl_enum, timeout_ms=5_000))
+        if not sw_ok:
+            raise RuntimeError("Impossible de passer en mode PTP (`Controller.planning_control`) sur le P7.")
+        self._active_controller = "planning_control"
+
+    def exit_ptp_mode(self) -> None:
+        if self._client is None or not self._control_acquired:
+            return
+        sdk = self._import_sdk() if self._client_factory is None else None
+        ctrl_enum = sdk.Controller.servo_control if sdk is not None else "servo_control"
+        self._client.switch_controller(ctrl_enum, timeout_ms=5_000)
+        self._active_controller = "servo_control"
+
+    def send_ptp_joint(
+        self,
+        q_target: List[float],
+        torque_limit: List[float],
+        velocity_scaling: float = 0.1,
+        acceleration_scaling: float = 0.15,
+    ) -> None:
+        # HARD SAFETY GATE: never send PTP trajectory unless explicitly armed
+        if self._client is None or not self._control_acquired:
+            return
+        vel_scale = max(0.05, min(0.50, float(velocity_scaling)))
+        acc_scale = max(0.05, min(0.50, float(acceleration_scaling)))
+        q_list = [float(x) for x in q_target[:NUM_JOINTS]]
+        eff_list = [float(x) for x in torque_limit[:NUM_JOINTS]]
+
+        if self._active_controller != "planning_control":
+            self.enter_ptp_mode()
+
+        if self._client_factory is not None:
+            self._client.move_joint(
+                q_list,
+                {
+                    "motion_type": "ptp",
+                    "eff": eff_list,
+                    "velocity_scaling_factor": vel_scale,
+                    "acceleration_scaling_factor": acc_scale,
+                    "blocking": False,
+                },
+            )
+            return
+
+        sdk = self._import_sdk()
+        options = sdk.JointMoveOptions(
+            eff=eff_list,
+            motion_type="ptp",
+            sampling_time=0.01,
+            allow_planning_time=5.0,
+            velocity_scaling_factor=vel_scale,
+            acceleration_scaling_factor=acc_scale,
+            blocking=False,
+        )
+        ok = bool(self._client.move_joint(q_list, options, timeout_ms=5_000))
+        if not ok:
+            raise RuntimeError("Trajectoire PTP refusée par le planificateur du P7 (vérifiez les butées/limites).")
+
     def set_gripper(
         self,
         ratio: float,
