@@ -8,6 +8,7 @@ Supports Windows and Linux:
 from __future__ import annotations
 
 import argparse
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
