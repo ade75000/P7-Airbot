@@ -277,8 +277,9 @@ class RobotController:
                     "z_floor": False,
                 }
         elif self.control_mode == "velocity":
+            use_fk_z_floor = self.driver.driver_type == "simulation"
             cmd = self.supervisor.compute_safe_velocity_command(
-                self.state.q, self.target_v, dt
+                self.state.q, self.target_v, dt, enforce_z_floor=use_fk_z_floor
             )
             self.driver.send_servo_joint(
                 cmd.q_cmd, cmd.v_cmd, cmd.kp, cmd.kd, cmd.torque_limit
@@ -297,8 +298,9 @@ class RobotController:
                     f"Plancher virtuel atteint (Z ≥ {self.supervisor.limits.z_min_m * 100:.0f} cm) — mouvement vers le bas bloqué.",
                 )
         else:
+            use_fk_z_floor = self.driver.driver_type == "simulation"
             cmd = self.supervisor.compute_safe_position_command(
-                self.state.q, self.target_q, dt
+                self.state.q, self.target_q, dt, enforce_z_floor=use_fk_z_floor
             )
             self.driver.send_servo_joint(
                 cmd.q_cmd, cmd.v_cmd, cmd.kp, cmd.kd, cmd.torque_limit
@@ -480,13 +482,15 @@ class RobotController:
 
         self._ensure_armed()
 
-        # Virtual Z-floor check before dispatching planned trajectory
-        _, tcp = forward_kinematics(q_clamped)
-        if tcp[2] < self.supervisor.limits.z_min_m:
-            raise RuntimeError(
-                f"Cible PTP refusée : hauteur outil ({tcp[2] * 100:.1f} cm) sous le plancher virtuel "
-                f"({self.supervisor.limits.z_min_m * 100:.0f} cm)."
-            )
+        # Virtual Z-floor check (only in Simulation where our approximate FK matches the sim geometry;
+        # on real P7 our stick-figure FK can invert J4 height and falsely block valid upward moves)
+        if self.driver.driver_type == "simulation":
+            _, tcp = forward_kinematics(q_clamped)
+            if tcp[2] < self.supervisor.limits.z_min_m:
+                raise RuntimeError(
+                    f"Cible PTP refusée : hauteur outil ({tcp[2] * 100:.1f} cm) sous le plancher virtuel "
+                    f"({self.supervisor.limits.z_min_m * 100:.0f} cm)."
+                )
 
         if self.control_mode != "ptp":
             self.set_mode("ptp")

@@ -252,6 +252,8 @@ class SafetySupervisor:
         q_curr: List[float],
         q_goal: List[float],
         dt: float,
+        *,
+        enforce_z_floor: bool = True,
     ) -> SafeCommand:
         """Compute velocity-, acceleration-, workspace-, and torque-window-clamped command."""
         eff_vel = self.limits.effective_max_vel()
@@ -322,12 +324,13 @@ class SafetySupervisor:
 
             q_next[i] = min(max(q_step, lower[i]), upper[i])
 
-        _, curr_tcp = forward_kinematics(q_curr)
-        _, next_tcp = forward_kinematics(q_next)
-        if next_tcp[2] < self.limits.z_min_m and next_tcp[2] < curr_tcp[2]:
-            q_next = list(q_curr)
-            v_next = [0.0] * NUM_JOINTS
-            blocked_z = True
+        if enforce_z_floor:
+            _, curr_tcp = forward_kinematics(q_curr)
+            _, next_tcp = forward_kinematics(q_next)
+            if next_tcp[2] < self.limits.z_min_m and next_tcp[2] < curr_tcp[2]:
+                q_next = list(q_curr)
+                v_next = [0.0] * NUM_JOINTS
+                blocked_z = True
 
         self._prev_v_cmd = list(v_next)
         return SafeCommand(
@@ -347,6 +350,8 @@ class SafetySupervisor:
         q_curr: List[float],
         v_target: List[float],
         dt: float,
+        *,
+        enforce_z_floor: bool = True,
     ) -> SafeCommand:
         """Velocity-controlled jog mode with strict velocity, accel, joint-limit, and Z-floor clamps."""
         eff_vel = self.limits.effective_max_vel()
@@ -390,12 +395,13 @@ class SafetySupervisor:
             v_next[i] = v_des
             q_next[i] = min(max(q_curr[i] + v_des * dt, lower[i]), upper[i])
 
-        _, curr_tcp = forward_kinematics(q_curr)
-        _, next_tcp = forward_kinematics(q_next)
-        if next_tcp[2] < self.limits.z_min_m and next_tcp[2] < curr_tcp[2]:
-            q_next = list(q_curr)
-            v_next = [0.0] * NUM_JOINTS
-            blocked_z = True
+        if enforce_z_floor:
+            _, curr_tcp = forward_kinematics(q_curr)
+            _, next_tcp = forward_kinematics(q_next)
+            if next_tcp[2] < self.limits.z_min_m and next_tcp[2] < curr_tcp[2]:
+                q_next = list(q_curr)
+                v_next = [0.0] * NUM_JOINTS
+                blocked_z = True
 
         self._prev_v_cmd = list(v_next)
         return SafeCommand(
