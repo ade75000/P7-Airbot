@@ -7,6 +7,8 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 import math
+import os
+from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .drivers import (
@@ -948,6 +950,8 @@ class RobotController:
                 "target_tcp": target_tcp,
             },
             "meta": {
+                "pid": os.getpid(),
+                "controller_file": str(Path(__file__).resolve()),
                 "joint_names": JOINT_NAMES_FR,
                 "profiles": {
                     k: {
