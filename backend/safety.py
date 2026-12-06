@@ -44,7 +44,7 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         description="Vitesse très lente (≤ 20°/s) et couple très faible : le bras s'arrête au moindre contact.",
         max_vel=[0.30, 0.30, 0.30, 0.35, 0.40, 0.40, 0.45],
         max_acc=[0.50, 0.50, 0.50, 0.60, 0.80, 0.80, 0.90],
-        max_torque=[8.0, 8.0, 6.0, 6.0, 3.0, 3.0, 2.5],
+        max_torque=[14.0, 18.0, 12.0, 10.0, 4.0, 4.0, 3.0],
         mit_kp=[18.0, 25.0, 18.0, 22.0, 8.0, 8.0, 6.0],
         mit_kd=[1.8, 2.0, 1.6, 1.8, 0.35, 0.35, 0.25],
         vel_scaling_ptp=0.08,
@@ -57,7 +57,7 @@ SAFETY_PROFILES: Dict[str, SafetyProfile] = {
         description="Adapté au travail près de personnes et de matériel fragile (effort et vitesse maîtrisés).",
         max_vel=[0.60, 0.60, 0.65, 0.70, 0.85, 0.85, 0.95],
         max_acc=[1.00, 1.00, 1.10, 1.20, 1.60, 1.60, 1.80],
-        max_torque=[14.0, 14.0, 10.0, 10.0, 4.5, 4.5, 3.5],
+        max_torque=[18.0, 24.0, 16.0, 14.0, 5.5, 5.5, 4.0],
         mit_kp=[35.0, 45.0, 35.0, 40.0, 12.0, 12.0, 10.0],
         mit_kd=[1.6, 1.8, 1.5, 1.6, 0.30, 0.30, 0.22],
         vel_scaling_ptp=0.15,
@@ -213,6 +213,8 @@ class SafetySupervisor:
         self,
         measured_torque: List[float],
         external_torque: Optional[List[float]] = None,
+        *,
+        allow_trip: bool = True,
     ) -> Tuple[bool, Optional[str], List[float]]:
         """Check measured joint efforts against configured ceilings."""
         eff_max_t = self.limits.effective_max_torque()
@@ -221,7 +223,12 @@ class SafetySupervisor:
             for i in range(NUM_JOINTS)
         ]
 
-        if not self.limits.collision_stop_enabled or self.collision_tripped or self.estop_active:
+        if (
+            not allow_trip
+            or not self.limits.collision_stop_enabled
+            or self.collision_tripped
+            or self.estop_active
+        ):
             return False, None, ratios
 
         for i in range(NUM_JOINTS):

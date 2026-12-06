@@ -588,3 +588,40 @@ def test_p7_reset_to_idle_normal_and_handover_preempt():
     assert res_eef_err["ok"] is False
     assert res_eef_err["eef_error"] == 42
     assert res_eef_err["needs_physical_reboot"] is True
+
+
+def test_p7_readonly_never_trips_estop_on_j2_gravity_or_spike():
+    class SpikeClient(FakeP7Client):
+        def __init__(self):
+            super().__init__()
+            self.spike_torque = [0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        def get_arm_joint_state(self):
+            return _FakeJointState(angles=list(self.q), velocities=[0.0] * 7, efforts=list(self.spike_torque))
+
+    fake = SpikeClient()
+    drv = AirbotP7Driver(backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: fake)
+    ctrl = RobotController(drv, endpoint_label="AIRBOT P7 gRPC (192.168.25.201:50071)")
+    assert ctrl.control_armed is False
+
+    # Even with a huge transient torque spike while disarmed / after reset_to_idle,
+    # step_once MUST NEVER trip collision_tripped or send set_arm_emergency_stop(True).
+    for _ in range(10):
+        ctrl.step_once(0.02)
+    assert ctrl.supervisor.collision_tripped is False
+    assert ctrl.supervisor.estop_active is False
+    assert "set_arm_emergency_stop:True" not in fake.calls
+
+    # And when armed, normal static J2 gravity torque (9.59 N·m) must NOT false-trip in debutant profile
+    fake.spike_torque = [0.0, 9.59, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ctrl.arm_control()
+    ctrl.step_once(0.02)
+    assert ctrl.supervisor.collision_tripped is False
+    assert ctrl.control_armed is True
+
+    # Real over-torque above ceiling while armed MUST still trip immediately
+    fake.spike_torque = [0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ctrl.step_once(0.02)
+    assert ctrl.supervisor.collision_tripped is True
+    assert ctrl.control_armed is False
+    assert "set_arm_emergency_stop:True" in fake.calls
