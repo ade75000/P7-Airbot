@@ -190,7 +190,7 @@ def create_app(controller: RobotController | None = None) -> Starlette:
         allow_preempt = body.get("allow_preempt") is True
         preempt_source = "teleoperation" if allow_preempt else ""
         try:
-            result = ctrl.reset_to_idle(preempt_source=preempt_source)
+            result = await asyncio.to_thread(ctrl.reset_to_idle, preempt_source=preempt_source)
             return JSONResponse(
                 {
                     "ok": bool(result.get("ok")),
