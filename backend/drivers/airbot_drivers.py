@@ -544,6 +544,8 @@ class AirbotP7Driver(RobotDriver):
         idle_eef = sdk.EEFControlMode.idle if sdk is not None else "idle"
 
         switched = False
+        eef_switched = not self._eef_detected
+        eef_clear_failed = False
         preempted = False
 
         # Step 1: Clear software E-Stop & arm/EEF motor errors (zero motion)
@@ -555,10 +557,11 @@ class AirbotP7Driver(RobotDriver):
             self._client.clear_error()
         except Exception:
             pass
-        try:
-            self._client.clear_eef_motor_err()
-        except Exception:
-            pass
+        if self._eef_detected:
+            try:
+                self._client.clear_eef_motor_err()
+            except Exception:
+                eef_clear_failed = True
 
         # Step 2: Acquire temporary lease (only call switch_controller if lease is held!)
         had_lease = self._control_acquired
@@ -574,10 +577,11 @@ class AirbotP7Driver(RobotDriver):
                 switched = bool(self._client.switch_controller(idle_ctrl, timeout_ms=5_000))
             except Exception:
                 switched = False
-            try:
-                self._client.switch_eef_control_mode(idle_eef, timeout_ms=3_000)
-            except Exception:
-                pass
+            if self._eef_detected:
+                try:
+                    eef_switched = bool(self._client.switch_eef_control_mode(idle_eef, timeout_ms=3_000))
+                except Exception:
+                    eef_switched = False
             try:
                 self._client.release_control()
             except Exception:
@@ -612,10 +616,11 @@ class AirbotP7Driver(RobotDriver):
                         switched = bool(ho_client.switch_controller(idle_ctrl, timeout_ms=5_000))
                     except Exception:
                         switched = False
-                    try:
-                        ho_client.switch_eef_control_mode(idle_eef, timeout_ms=3_000)
-                    except Exception:
-                        pass
+                    if self._eef_detected:
+                        try:
+                            eef_switched = bool(ho_client.switch_eef_control_mode(idle_eef, timeout_ms=3_000))
+                        except Exception:
+                            eef_switched = False
                     try:
                         ho_client.release_control()
                     except Exception:
@@ -631,13 +636,30 @@ class AirbotP7Driver(RobotDriver):
 
         self._control_acquired = False
         self._eef_csp_ready = False
-        self._eef_mode = "idle"
+        if eef_switched:
+            self._eef_mode = "idle"
+        try:
+            real_eef_mode = self._client.get_eef_mode()
+            if isinstance(real_eef_mode, dict):
+                mode_val = real_eef_mode.get("current_mode")
+                if mode_val is not None:
+                    self._eef_mode = str(getattr(mode_val, "value", mode_val)).lower()
+            elif real_eef_mode is not None:
+                self._eef_mode = str(getattr(real_eef_mode, "value", real_eef_mode)).lower()
+        except Exception:
+            pass
         self._active_controller = "idle"
 
         # Step 3: Read authoritative fresh state from P7
         st = self.read_state()
         is_idle = st.fsm_state.upper() == "IDLE"
-        if is_idle:
+        eef_idle_ok = (not self._eef_detected) or (
+            eef_switched and str(st.eef_mode).lower() in ("idle", "unknown", "")
+        )
+        eef_fault_ok = (not self._eef_detected) or (st.gripper_error == 0)
+        overall_ok = is_idle and eef_idle_ok and eef_fault_ok
+
+        if overall_ok:
             msg = (
                 "Bras AIRBOT P7 remis en IDLE (verrouillé, aucun mouvement)"
                 + (" après reprise du bail." if preempted else ".")
@@ -647,6 +669,17 @@ class AirbotP7Driver(RobotDriver):
                 "Le bras reste en EMERGENCY_STOPPED après le reset logiciel : "
                 "vérifiez le bouton d'arrêt d'urgence physique ou redémarrez le contrôleur du bras."
             )
+        elif is_idle and not eef_fault_ok:
+            msg = (
+                f"Bras en IDLE, mais la pince reste en défaut moteur (code {st.gripper_error})"
+                + (" (clear_eef_motor_err non supporté/échoué)" if eef_clear_failed else "")
+                + " : vérifiez la pince ou redémarrez le contrôleur."
+            )
+        elif is_idle and not eef_idle_ok:
+            msg = (
+                f"Bras en IDLE, mais la pince n'a pas pu repasser en IDLE (mode actuel : {st.eef_mode}) : "
+                "vérifiez la pince ou redémarrez le contrôleur."
+            )
         else:
             msg = (
                 f"Impossible de repasser le bras en IDLE (état actuel : FSM={st.fsm_state}, "
@@ -654,10 +687,12 @@ class AirbotP7Driver(RobotDriver):
                 "ou un redémarrage physique du bras est nécessaire."
             )
         return {
-            "ok": is_idle,
+            "ok": overall_ok,
             "switched_to_idle": switched or is_idle,
+            "eef_idle": eef_idle_ok,
+            "eef_error": st.gripper_error,
             "preempted": preempted,
-            "needs_physical_reboot": not is_idle,
+            "needs_physical_reboot": not overall_ok,
             "fsm_state": st.fsm_state,
             "controller_state": st.controller_state,
             "message": msg,

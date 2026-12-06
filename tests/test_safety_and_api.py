@@ -547,3 +547,44 @@ def test_p7_reset_to_idle_normal_and_handover_preempt():
     assert res2["fsm_state"] == "EMERGENCY_STOPPED"
     assert "EMERGENCY_STOPPED" in res2["message"]
     assert ctrl.control_armed is False
+
+    # Scenario 3: Gripper fails to switch to IDLE or retains a motor fault -> must NOT mask as ok=True
+    class FaultyGripperClient(FakeP7Client):
+        def __init__(self, fail_idle: bool = False, fault_code: int = 0):
+            super().__init__()
+            self.fail_idle = fail_idle
+            self.fault_code = fault_code
+            self.eef_mode = "csp"
+
+        def clear_eef_motor_err(self):
+            raise NotImplementedError("unsupported on gRPC")
+
+        def switch_eef_control_mode(self, mode, timeout_ms: int = 3000) -> bool:
+            if self.fail_idle:
+                return False
+            self.eef_mode = str(mode)
+            return True
+
+        def get_eef_mode(self):
+            return {"has_eef": True, "current_mode": self.eef_mode}
+
+        def get_eef_motor_state(self):
+            return SimpleNamespace(valid=True, eef_temp=[30.0], eef_error_id=[self.fault_code])
+
+    drv_eef_stuck = AirbotP7Driver(
+        backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: FaultyGripperClient(fail_idle=True)
+    )
+    ctrl_eef_stuck = RobotController(drv_eef_stuck, endpoint_label="AIRBOT P7 gRPC")
+    res_eef_stuck = ctrl_eef_stuck.reset_to_idle()
+    assert res_eef_stuck["ok"] is False
+    assert res_eef_stuck["eef_idle"] is False
+    assert res_eef_stuck["needs_physical_reboot"] is True
+
+    drv_eef_err = AirbotP7Driver(
+        backend="grpc", host="192.168.25.201", port=50071, client_factory=lambda: FaultyGripperClient(fault_code=42)
+    )
+    ctrl_eef_err = RobotController(drv_eef_err, endpoint_label="AIRBOT P7 gRPC")
+    res_eef_err = ctrl_eef_err.reset_to_idle()
+    assert res_eef_err["ok"] is False
+    assert res_eef_err["eef_error"] == 42
+    assert res_eef_err["needs_physical_reboot"] is True
