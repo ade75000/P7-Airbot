@@ -381,8 +381,10 @@ def test_http_and_websocket_api_7dof():
         assert code == 200 and res["snapshot"]["safety"]["safe_to_move"] is True
         assert res["snapshot"]["control_armed"] is False
 
-        # Reset IDLE endpoint works and keeps control locked in IDLE
+        # Reset IDLE endpoint requires explicit confirmation and keeps control locked in IDLE
         code, res = _http_json(f"{base}/api/reset-idle", "POST", {})
+        assert code == 400 and res["ok"] is False
+        code, res = _http_json(f"{base}/api/reset-idle", "POST", {"confirm": True})
         assert code == 200 and res["ok"] is True
         assert res["result"]["fsm_state"] == "IDLE"
         assert res["snapshot"]["control_armed"] is False

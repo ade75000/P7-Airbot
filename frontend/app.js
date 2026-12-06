@@ -709,7 +709,7 @@
     btnResetIdle.disabled = true;
     btnResetIdleBanner.disabled = true;
     try {
-      const res = await apiPost("/api/reset-idle", {});
+      const res = await apiPost("/api/reset-idle", { confirm: true, allow_preempt: true });
       const msg =
         (res.data && res.data.result && res.data.result.message) ||
         (res.data && res.data.error) ||

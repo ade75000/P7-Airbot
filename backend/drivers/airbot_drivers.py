@@ -582,8 +582,8 @@ class AirbotP7Driver(RobotDriver):
                 self._client.release_control()
             except Exception:
                 pass
-        else:
-            # Another client holds the lease: attempt guarded high-priority handover
+        elif preempt_source:
+            # Another client holds the lease: attempt guarded high-priority handover only when explicitly requested
             ho_client = None
             try:
                 ho_client = self._create_handover_client(preempt_source)

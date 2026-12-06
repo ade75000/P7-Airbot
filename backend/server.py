@@ -178,7 +178,17 @@ def create_app(controller: RobotController | None = None) -> Starlette:
             body: Dict[str, Any] = await request.json()
         except Exception:
             body = {}
-        preempt_source = str(body.get("preempt_source", "teleoperation")).strip() or "teleoperation"
+        if body.get("confirm") is not True:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Confirmation opérateur explicite requise (confirm: true) pour le Reset IDLE.",
+                    "snapshot": ctrl.get_snapshot(),
+                },
+                status_code=400,
+            )
+        allow_preempt = body.get("allow_preempt") is True
+        preempt_source = "teleoperation" if allow_preempt else ""
         try:
             result = ctrl.reset_to_idle(preempt_source=preempt_source)
             return JSONResponse(
